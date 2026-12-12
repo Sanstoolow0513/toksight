@@ -1,9 +1,9 @@
 import { collectAll, filterEntries } from './collect.js';
-import { activityRange, buildHeatmap, buildTrend, buildTrendByAgent, buildWebExtras, localTimezone } from './webdata.js';
+import { activityRange, buildWebExtras } from './webdata.js';
 import { buildComparison } from './comparison.js';
 import { buildCostCoverage } from './costcoverage.js';
 import { resolveWebQuery } from './webquery.js';
-import { calendarDaysBetween, dateKey, endOfDay, startOfDay, stepDay, weekday } from './dates.js';
+import { dateKey, endOfDay, groupingTimezone, localTimezone } from './dates.js';
 import { localDate, unpricedModels } from './aggregate.js';
 import { createUsageDatabase } from './database.js';
 import { getPricing, PRICE_REFRESH_MS } from './pricing.js';
@@ -24,12 +24,16 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
   let startupPricingWarnings = [];
   let timer = null, closed = false, inflightSetup = null;
   const assertOpen = () => { if (closed) throw new Error('web service is closed'); };
+  function autoUpdateEnabled() {
+    const { completed, autoUpdate } = database.priceStatus();
+    return completed && autoUpdate;
+  }
   function schedule() {
     if (timer) clearIntervalImpl(timer);
     timer = null;
-    if (!base.offline && database.priceStatus().completed && database.priceStatus().autoUpdate) {
+    if (!base.offline && autoUpdateEnabled()) {
       timer = setIntervalImpl(() => {
-        if (database.priceStatus().completed && database.priceStatus().autoUpdate) {
+        if (autoUpdateEnabled()) {
           void updatePrices().catch((err) => { if (!closed) startupPricingWarnings = [err.message]; });
         }
       }, 60 * 60 * 1000);
@@ -94,7 +98,7 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
   }
   async function initialize() {
     if (!database.read()) await refresh();
-    if (database.priceStatus().completed && database.priceStatus().autoUpdate) await updatePrices();
+    if (autoUpdateEnabled()) await updatePrices();
     initialized = true;
     schedule();
   }
@@ -104,47 +108,34 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
     await refresh();
     return database.read();
   }
-  function resolveQuery(params, time, allowed) {
-    try { return resolveWebQuery(params, base, time, allowed); }
+  async function reportContext(params, allowed) {
+    const time = now();
+    let opts;
+    try { opts = resolveWebQuery(params, base, time, allowed); }
     catch (err) { err.status = 400; err.code = 'BAD_QUERY'; throw err; }
+    // The grid and the selection must both read after any due price update.
+    if (inflightPrices) await inflightPrices;
+    else if (initialized && autoUpdateEnabled()) await updatePrices();
+    const raw = await snapshot();
+    const scope = filterEntries(raw.entries, { ...base, clients: opts.clients }).entries;
+    return { time, opts, raw, scope };
   }
   const getData = async (params = new URLSearchParams()) => {
-    const time = now();
-    const opts = resolveQuery(params, time);
-    if (initialized && database.priceStatus().completed && database.priceStatus().autoUpdate) await updatePrices();
-    const raw = await snapshot();
+    const { time, opts, raw, scope } = await reportContext(params);
     const timezone = opts.timezone;
     const filtered = filterEntries(raw.entries, opts);
     if (opts.days) {
       const wanted = new Set(opts.days);
-      filtered.entries = filtered.entries.filter((entry) => wanted.has(dateKey(entry.timestamp, timezone)));
+      const zone = groupingTimezone(timezone);
+      filtered.entries = filtered.entries.filter((entry) => wanted.has(dateKey(entry.timestamp, zone)));
     }
     const ctx = { ...raw, opts, entries: filtered.entries, warnings: [...raw.warnings, ...filtered.warnings, ...startupPricingWarnings] };
-    const scope = filterEntries(raw.entries, { ...base, clients: opts.clients }).entries;
-    const payload = { ...buildPayload(ctx), ...buildWebExtras(ctx.entries, { top: opts.top, now: time, timezone }) };
-    let selection = null;
-    if (opts.since != null || opts.until != null) {
-      const end = opts.until ?? endOfDay(time, timezone);
-      const start = startOfDay(opts.since ?? activityRange(ctx.entries).firstAt ?? end, timezone);
-      if (start <= end) {
-        const fullDays = calendarDaysBetween(start, end, timezone) + 1;
-        const days = Math.min(fullDays, 366);
-        const shownStart = stepDay(end, -(days - 1), timezone);
-        const weeks = Math.ceil((days + weekday(shownStart, timezone)) / 7);
-        selection = {
-          since: shownStart, until: end, truncated: fullDays > days,
-          rows: buildTrend(ctx.entries, { days, now: end, timezone }),
-          byAgent: buildTrendByAgent(ctx.entries, { days, now: end, timezone }),
-          heatmap: buildHeatmap(ctx.entries, { weeks, now: end, timezone }),
-        };
-      }
-    }
     return {
-      ...payload,
+      ...buildPayload(ctx),
+      ...buildWebExtras(ctx.entries, { top: opts.top, now: time, timezone, since: opts.since, until: opts.until }),
       priceDatabase: { ...database.priceStatus(), offline: Boolean(base.offline), updating: Boolean(inflightPrices) },
       snapshot: { refreshedAt: raw.refreshedAt, entries: raw.entries.length },
       scopeRange: activityRange(scope),
-      selection,
       costCoverage: buildCostCoverage(ctx.entries, raw),
       comparison: buildComparison(scope, opts, base, raw, time),
       view: {
@@ -155,30 +146,19 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
       },
     };
   };
-  // A committed snapshot owns one calendar result. Replacing it also releases
-  // the old cache, including when another process writes to the database.
-  const calendars = new WeakMap();
   getData.calendar = async (params = new URLSearchParams()) => {
-    const time = now();
-    const opts = resolveQuery(params, time, calendarOptions);
+    const { time, opts, raw, scope } = await reportContext(params, calendarOptions);
     const timezone = opts.timezone ?? localTimezone();
-    const today = localDate(time, timezone);
-    const raw = await snapshot();
-    let result = calendars.get(raw);
-    if (!result || result.timezone !== timezone || result.view.today !== today) {
-      const until = Math.min(opts.until ?? Infinity, endOfDay(time, timezone));
-      const { entries, warnings } = filterEntries(raw.entries, { ...opts, until });
-      result = {
-        version: reportVersion, timezone, view: { today, availableClients: opts.availableClients },
-        scopeRange: activityRange(filterEntries(raw.entries, opts).entries),
-        snapshot: { refreshedAt: raw.refreshedAt, entries: raw.entries.length },
-        daily: dailyRows(entries, timezone),
-        pricing: { updates: raw.pricing.updates ?? {}, unpricedModels: unpricedModels(entries, raw.pricing.priceFor) },
-        warnings: [...raw.warnings, ...warnings],
-      };
-      calendars.set(raw, result);
-    }
-    return { ...result, warnings: [...result.warnings, ...startupPricingWarnings] };
+    const until = Math.min(opts.until ?? Infinity, endOfDay(time, timezone));
+    const { entries, warnings } = filterEntries(raw.entries, { ...opts, until });
+    return {
+      version: reportVersion, timezone, view: { today: localDate(time, timezone), availableClients: opts.availableClients },
+      scopeRange: activityRange(scope),
+      snapshot: { refreshedAt: raw.refreshedAt, entries: raw.entries.length },
+      daily: dailyRows(entries, timezone),
+      pricing: { updates: raw.pricing.updates ?? {}, unpricedModels: unpricedModels(entries, raw.pricing.priceFor) },
+      warnings: [...raw.warnings, ...warnings, ...startupPricingWarnings],
+    };
   };
   getData.initialize = initialize;
   getData.refresh = refresh;

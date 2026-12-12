@@ -11,6 +11,20 @@ const formatters = new Map();
 const midnights = new Map();
 const pad = (n) => String(n).padStart(2, '0');
 
+export function localTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
+}
+
+// Resolve once before grouping a batch. Local Date getters are much cheaper
+// than formatToParts per entry. Keep the explicit zone for calendar boundaries.
+export function groupingTimezone(timeZone) {
+  return timeZone && timeZone !== localTimezone() ? timeZone : undefined;
+}
+
 export function validateTimezone(value) {
   if (typeof value !== 'string' || !value || value.length > 100 || /^[+-]/.test(value)) throw new Error('invalid timezone');
   try { return new Intl.DateTimeFormat('en', { timeZone: value }).resolvedOptions().timeZone; }

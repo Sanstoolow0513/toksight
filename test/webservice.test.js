@@ -45,7 +45,9 @@ test('calendar daily rows and footer match the scoped report across DST and midn
   assert.deepEqual(calendar.scopeRange, { firstAt: start, lastAt: end });
   assert.equal(calendar.daily[0].requests, 2);
   assert.equal(calendar.daily[0].sessions, 1);
-  assert.equal((await get.calendar(zone)).daily, calendar.daily);
+  const again = await get.calendar(zone);
+  assert.deepEqual(again.daily, calendar.daily);
+  assert.notEqual(again.daily, calendar.daily, 'each request owns its daily rows');
   const tokyo = await get.calendar(query('timezone=Asia/Tokyo'));
   assert.equal(tokyo.view.today, '2026-11-02');
   assert.deepEqual(tokyo.daily.map((r) => r.requests), [2, 1]);
@@ -55,6 +57,50 @@ test('calendar daily rows and footer match the scoped report across DST and midn
   for (const params of ['timezone=', 'timezone=bogus', 'timezone=UTC&timezone=UTC', 'period=all']) {
     await assert.rejects(get.calendar(query(params)), { status: 400, code: 'BAD_QUERY' });
   }
+});
+
+test('calendar and selection wait for the same automatic price update before reading usage', async (t) => {
+  let time = Date.parse('2026-10-01T12:00:00Z'), calls = 0;
+  const usage = entry({ client: 'codex', model: 'gpt-test', timestamp: time, costUsd: null });
+  const rate = { scope: 'default', source: 'litellm', provider: 'openai', modelId: usage.model, name: usage.model,
+    input: 0.01, cacheRead: 0, cacheWrite: 0, output: 0 };
+  const get = createWebDataService(parseArgs([]), {
+    database: memoryDatabase(), now: () => time, collect: async () => raw([usage]),
+    genericPricing: async () => {
+      calls++;
+      return { records: calls === 1 ? [] : [rate], sourceDetails: { litellm: { fetchedAt: new Date(time).toISOString(), state: 'fresh' } } };
+    },
+  });
+  t.after(() => get.close());
+  await get.initialize();
+  const zone = query('timezone=UTC');
+  assert.equal((await get.calendar(zone)).daily[0].pricedRequests, 0);
+  time = Date.parse('2026-10-09T12:00:00Z');
+  const [calendar, selection] = await Promise.all([
+    get.calendar(zone),
+    get(query('period=custom&since=2026-10-01&until=2026-10-01&timezone=UTC')),
+  ]);
+  assert.equal(calls, 2);
+  assert.equal(calendar.daily[0].costUsd, 1);
+  assert.deepEqual(calendar.daily, selection.daily);
+  assert.deepEqual(calendar.pricing.updates, selection.pricing.updates);
+  assert.deepEqual(calendar.pricing.unpricedModels, []);
+  time = Date.parse('2026-10-17T12:00:00Z');
+  await get.calendar(zone);
+  assert.equal(calls, 3, 'the calendar also checks for updates without a selection request');
+});
+
+test('both reports wait for in-flight manual pricing even when automatic updates are off', async (t) => {
+  const database = memoryDatabase();
+  database.completeSetup({ autoUpdate: false });
+  const get = createWebDataService(parseArgs([]), { database, now, collect: async () => raw([entry()]) });
+  t.after(() => get.close());
+  await get.initialize();
+  assert.deepEqual((await get.calendar()).pricing.updates, {});
+  const [update, report, calendar] = await Promise.all([get.updatePrices(), get(), get.calendar()]);
+  assert.equal(update.updates.litellm.fetchedAt, new Date(now()).toISOString());
+  assert.deepEqual(report.pricing.updates, update.updates);
+  assert.deepEqual(calendar.pricing.updates, update.updates);
 });
 
 test('calendar reads the new committed snapshot even if its refresh timestamp is unchanged', async (t) => {
@@ -221,6 +267,7 @@ test('invalid dates, ranges, agents and duplicate parameters fail before collect
   for (const value of ['period=bad', 'since=2026-02-30', 'since=2026-13-01', 'since=2026-09-09&until=2026-09-08', 'client=unknown', 'client=constructor', 'client=__proto__', 'client=', 'period=custom', 'period=7d&since=2026-09-01', 'since=2026-09-01&since=2026-09-02', 'offline=true']) {
     await assert.rejects(get(query(value)), (err) => err.status === 400 && err.code === 'BAD_QUERY', value);
   }
+  await assert.rejects(get.calendar(query('period=all')), { status: 400, code: 'BAD_QUERY' });
   assert.equal(count, 0);
   assert.throws(() => parseDateArg('2026-02-30', 'start'), /invalid date/);
   get.close();
@@ -389,6 +436,11 @@ test('days= keeps only the listed local days of the range, in the report time zo
     assert.equal(picked.totals.inputTokens, 9);
     assert.deepEqual(picked.daily.map((r) => r.date), ['2026-09-01', '2026-09-06']);
     assert.deepEqual(picked.view.days, ['2026-09-01', '2026-09-06'], 'sorted and de-duplicated');
+    assert.deepEqual(picked.selection.rows.map((row) => row.requests), [1, 0, 0, 0, 0, 1]);
+    assert.deepEqual(picked.selection.byAgent.map((row) => row.clients), [{ claude: 61 }, {}, {}, {}, {}, { claude: 68 }]);
+    assert.deepEqual(picked.trend.filter((row) => row.requests), picked.selection.rows.filter((row) => row.requests));
+    assert.deepEqual(picked.trendByAgent[30].filter((row) => row.tokens), picked.selection.byAgent.filter((row) => row.tokens));
+    assert.deepEqual(picked.heatmap.days.filter((row) => row.requests), picked.selection.heatmap.days.filter((row) => row.requests));
     const la = await get(query('period=custom&since=2026-09-01&until=2026-09-06&timezone=America%2FLos_Angeles&days=2026-09-05'));
     assert.equal(la.totals.inputTokens, 12, 'days follow the requested zone');
     const outside = await get(query('period=custom&since=2026-09-01&until=2026-09-02&days=2026-09-05'));

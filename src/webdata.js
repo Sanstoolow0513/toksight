@@ -4,7 +4,7 @@
 // matching the `daily`/`monthly` grouping in aggregate.js.
 
 import { summarize, cacheHitRate, localDate, localMonth, bySession } from './aggregate.js';
-import { dateParts, dayKeyToTs, eachDay, startOfDay, stepDay, weekday } from './dates.js';
+import { calendarDaysBetween, dateParts, dayKeyToTs, eachDay, endOfDay, groupingTimezone, localTimezone, startOfDay, stepDay, weekday } from './dates.js';
 
 function roundUsd(v) {
   return Math.round(v * 1e6) / 1e6;
@@ -14,16 +14,17 @@ function zeroDay(date) {
   return { date, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, tokens: 0, costUsd: 0, requests: 0, sessions: 0 };
 }
 
-// One bucket per local day that has timestamped activity. Entries without a
-// timestamp are unattributable and intentionally excluded from time-series.
+// The selected range and all rolling charts share these buckets for one
+// request. Untimestamped entries cannot be assigned to a day.
 function buildDayBuckets(entries, timezone) {
+  const zone = groupingTimezone(timezone);
   const buckets = new Map();
   for (const e of entries) {
     if (!Number.isFinite(e.timestamp)) continue;
-    const key = localDate(e.timestamp, timezone);
+    const key = localDate(e.timestamp, zone);
     let b = buckets.get(key);
     if (!b) {
-      b = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, costUsd: 0, requests: 0, sessions: new Set() };
+      b = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, costUsd: 0, requests: 0, sessions: new Set(), clients: new Map() };
       buckets.set(key, b);
     }
     b.input += e.inputTokens;
@@ -33,6 +34,8 @@ function buildDayBuckets(entries, timezone) {
     if (e.costUsd != null) b.costUsd += e.costUsd;
     b.requests += 1;
     if (e.sessionId != null) b.sessions.add(e.sessionId);
+    const tokens = e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens;
+    b.clients.set(e.client, (b.clients.get(e.client) ?? 0) + tokens);
   }
   return buckets;
 }
@@ -57,8 +60,8 @@ function bucketRow(b, date) {
 // GitHub-style grid: whole weeks starting on Sunday, ending at today. The last
 // column is partial (only up to today's weekday), so days.length is
 // (weeks - 1) * 7 + weekdayOf(now) + 1.
-export function buildHeatmap(entries, { weeks = 53, now = Date.now(), timezone } = {}) {
-  const buckets = buildDayBuckets(entries, timezone);
+export function buildHeatmap(entries, { weeks = 53, now = Date.now(), timezone, buckets } = {}) {
+  buckets ??= buildDayBuckets(entries, timezone);
   const todayStart = startOfDay(now, timezone);
   const gridStart = stepDay(todayStart, -((weeks - 1) * 7 + weekday(now, timezone)), timezone);
   const days = [];
@@ -74,8 +77,8 @@ export function buildHeatmap(entries, { weeks = 53, now = Date.now(), timezone }
 
 // Zero-filled per-day rows for the recent-trend chart, with token classes kept
 // separate so the UI can stack fresh input / cache reads / output.
-export function buildTrend(entries, { days = 30, now = Date.now(), timezone } = {}) {
-  const buckets = buildDayBuckets(entries, timezone);
+export function buildTrend(entries, { days = 30, now = Date.now(), timezone, buckets } = {}) {
+  buckets ??= buildDayBuckets(entries, timezone);
   const todayStart = startOfDay(now, timezone);
   const rows = [];
   for (const ts of eachDay(stepDay(todayStart, -(days - 1), timezone), todayStart, timezone)) {
@@ -90,38 +93,26 @@ export function buildTrend(entries, { days = 30, now = Date.now(), timezone } = 
 // clients: {id: tokens} }`; agents absent on a day are simply missing from
 // the map (treated as 0). cost/sessions are day totals shared with the
 // class-split trend rows.
-export function buildTrendByAgent(entries, { days = 30, now = Date.now(), timezone } = {}) {
-  const buckets = buildDayBuckets(entries, timezone);
-  const perClient = new Map();
-  for (const e of entries) {
-    if (!Number.isFinite(e.timestamp)) continue;
-    const key = localDate(e.timestamp, timezone);
-    let c = perClient.get(key);
-    if (!c) {
-      c = new Map();
-      perClient.set(key, c);
-    }
-    const t = e.inputTokens + e.outputTokens + e.cacheReadTokens + e.cacheWriteTokens;
-    c.set(e.client, (c.get(e.client) || 0) + t);
-  }
+export function buildTrendByAgent(entries, { days = 30, now = Date.now(), timezone, buckets } = {}) {
+  buckets ??= buildDayBuckets(entries, timezone);
   const todayStart = startOfDay(now, timezone);
   const rows = [];
   for (const ts of eachDay(stepDay(todayStart, -(days - 1), timezone), todayStart, timezone)) {
     const date = localDate(ts, timezone);
     const b = buckets.get(date);
-    const c = perClient.get(date);
     rows.push({
       date,
       tokens: b ? b.input + b.cacheRead + b.cacheWrite + b.output : 0,
       costUsd: b ? roundUsd(b.costUsd) : 0,
       sessions: b ? b.sessions.size : 0,
-      clients: c ? Object.fromEntries(c) : {},
+      clients: b ? Object.fromEntries(b.clients) : {},
     });
   }
   return rows;
 }
 
 export function buildHourly(entries, timezone) {
+  const zone = groupingTimezone(timezone);
   const hours = Array.from({ length: 24 }, (_, hour) => ({
     hour,
     input: 0,
@@ -134,7 +125,7 @@ export function buildHourly(entries, timezone) {
   }));
   for (const e of entries) {
     if (!Number.isFinite(e.timestamp)) continue;
-    const h = hours[dateParts(e.timestamp, timezone).hour];
+    const h = hours[dateParts(e.timestamp, zone).hour];
     h.input += e.inputTokens;
     h.cacheRead += e.cacheReadTokens;
     h.cacheWrite += e.cacheWriteTokens;
@@ -240,14 +231,6 @@ export function activityRange(entries) {
   return { firstAt, lastAt };
 }
 
-export function localTimezone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-  } catch {
-    return null;
-  }
-}
-
 // Consecutive active-day runs over ALL history (not just the heatmap window).
 // `current` may end yesterday: a day still in progress shouldn't reset it.
 function computeStreaks(activeDates, now, timezone) {
@@ -272,39 +255,65 @@ function computeStreaks(activeDates, now, timezone) {
 }
 
 // Per-day rows over the FULL history (heatmap only covers the recent window).
-function allDayRows(entries, timezone) {
-  return [...buildDayBuckets(entries, timezone).entries()]
+function allDayRows(buckets) {
+  return [...buckets]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([date, b]) => bucketRow(b, date));
 }
 
+// Limit only the displayed window; totals and comparisons cover the entire selection.
+function buildSelection(entries, { since, until, firstAt, now, timezone, buckets }) {
+  if (since == null && until == null) return null;
+  const end = until ?? endOfDay(now, timezone);
+  const start = startOfDay(since ?? firstAt ?? end, timezone);
+  if (start > end) return null;
+  const fullDays = calendarDaysBetween(start, end, timezone) + 1;
+  const days = Math.min(fullDays, 366);
+  const shownStart = stepDay(end, -(days - 1), timezone);
+  const weeks = Math.ceil((days + weekday(shownStart, timezone)) / 7);
+  const window = { now: end, timezone, buckets };
+  return {
+    since: shownStart, until: end, truncated: fullDays > days,
+    rows: buildTrend(entries, { ...window, days }),
+    byAgent: buildTrendByAgent(entries, { ...window, days }),
+    heatmap: buildHeatmap(entries, { ...window, weeks }),
+  };
+}
+
 // Everything the dashboard needs beyond the `--json` payload. `top` mirrors the
 // CLI --top limit for the sessions table.
-export function buildWebExtras(entries, { top = 20, weeks = 53, now = Date.now(), timezone } = {}) {
+export function buildWebExtras(entries, { top = 20, weeks = 53, now = Date.now(), timezone, since, until } = {}) {
   const { topSessions, longestSession } = buildSessionRows(entries, { top });
+  const range = activityRange(entries);
+  const buckets = buildDayBuckets(entries, timezone);
+  const charts = { now, timezone, buckets };
+  const zone = groupingTimezone(timezone);
   const todayStart = startOfDay(now, timezone);
-  const activeDays = allDayRows(entries, timezone).filter((d) => d.tokens > 0);
+  const today = localDate(now, timezone), month = localMonth(now, timezone);
+  const last7Start = stepDay(todayStart, -6, timezone), last30Start = stepDay(todayStart, -29, timezone);
+  const activeDays = allDayRows(buckets).filter((d) => d.tokens > 0);
   const peakDay = activeDays.reduce(
     (best, d) => (best == null || d.tokens > best.tokens ? { date: d.date, tokens: d.tokens, costUsd: d.costUsd } : best),
     null,
   );
   return {
     timezone: timezone ?? localTimezone(),
-    activityRange: activityRange(entries),
-    heatmap: buildHeatmap(entries, { weeks, now, timezone }),
-    trend: buildTrend(entries, { days: 30, now, timezone }),
-    trend7: buildTrend(entries, { days: 7, now, timezone }),
-    trend90: buildTrend(entries, { days: 90, now, timezone }),
+    activityRange: range,
+    selection: buildSelection(entries, { ...charts, since, until, firstAt: range.firstAt }),
+    heatmap: buildHeatmap(entries, { ...charts, weeks }),
+    trend: buildTrend(entries, { ...charts, days: 30 }),
+    trend7: buildTrend(entries, { ...charts, days: 7 }),
+    trend90: buildTrend(entries, { ...charts, days: 90 }),
     trendByAgent: {
-      7: buildTrendByAgent(entries, { days: 7, now, timezone }),
-      30: buildTrendByAgent(entries, { days: 30, now, timezone }),
-      90: buildTrendByAgent(entries, { days: 90, now, timezone }),
+      7: buildTrendByAgent(entries, { ...charts, days: 7 }),
+      30: buildTrendByAgent(entries, { ...charts, days: 30 }),
+      90: buildTrendByAgent(entries, { ...charts, days: 90 }),
     },
     hourly: buildHourly(entries, timezone),
-    today: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && localDate(e.timestamp, timezone) === localDate(now, timezone)),
-    last7Days: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && e.timestamp >= stepDay(todayStart, -6, timezone)),
-    last30Days: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && e.timestamp >= stepDay(todayStart, -29, timezone)),
-    thisMonth: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && localMonth(e.timestamp, timezone) === localMonth(now, timezone)),
+    today: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && localDate(e.timestamp, zone) === today),
+    last7Days: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && e.timestamp >= last7Start),
+    last30Days: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && e.timestamp >= last30Start),
+    thisMonth: rangeStats(entries, (e) => Number.isFinite(e.timestamp) && localMonth(e.timestamp, zone) === month),
     activeDays: activeDays.length,
     streaks: computeStreaks(
       activeDays.map((d) => d.date),
