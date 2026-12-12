@@ -22,11 +22,13 @@
 
 CLI 的 `--since` / `--until` 与按天聚合保持机器本地时区。Web 可传 `timezone`（IANA 名称，省略时仍使用服务端本地时区）；浏览器默认检测自己的时区，手动选择保存在 `toksight-timezone`。所有服务端算法集中在 `src/dates.js`，通过可选时区参数参与日期边界、天/月分组、小时归属、热力图、趋势、连续天数和相邻周期计算，不修改全局 `process.env.TZ` 或原始时间戳。
 
-按所选时区的日历天运算。`Intl.DateTimeFormat` 提供该时区的年月日 / 小时；缓存的日界查找处理午夜缺失或重复，整日范围包含最后一毫秒。每一天仍使用 24 个钟面小时桶，重复小时合并、跳过小时为零，界面不区分夏令 / 冬令子视图。前端 `frontend/lib/period.js` 用所选时区生成真实时间的日期键，月 / 年 / 周与日步进只对民用日期标签运算；UTC 仅充当标签运算的临时日历，不能用真实时间的 UTC 日期替代当地日期。
+按所选时区的日历天运算。批量分组时，统计时区与服务端本地时区相同就用 `Date` 的本地年月日和小时，其他时区用 `Intl.DateTimeFormat` 转换。显式传入的时区仍用于计算日期边界和标注报告。缓存的日界查找处理午夜缺失或重复，整日范围包含最后一毫秒。每一天仍使用 24 个钟面小时桶，重复小时合并、跳过小时为零，界面不区分夏令 / 冬令子视图。前端 `frontend/lib/period.js` 用所选时区生成真实时间的日期键，月 / 年 / 周与日步进只对民用日期标签运算；UTC 仅充当标签运算的临时日历，不能用真实时间的 UTC 日期替代当地日期。
 
 Web 查询 `period` 接受 `all`、`today`、`7d`、`30d`、`month`、`custom`，另有 `client`、`since`、`until`、`timezone`、`days`。`custom` 必须同时带起止日；预设周期不能带起止日。`days` 是逗号分隔的 `YYYY-MM-DD` 本地日列表（按 `timezone` 解释，最多 4000 个，服务端排序去重），只保留这些日期的记录，并与其他筛选取交集，不会扩大范围；响应的 `view.days` 回显规范化后的列表，未传时为 `null`。前端日历的不连续选区以 `since` / `until` 包住首尾日并附 `days`。未知 / 重复参数、无效日期、格式错误的 `days` 或时区均返回 HTTP 400。查询与启动时的客户端、绝对时间范围取交集，不能扩大启动范围。`scopeRange` 反映启动范围内的活动边界，与当前查询周期无关。`timezone` 返回本次报告实际使用的时区；CLI JSON 的字段语义保持不变。
 
 ## JSON 形状
+
+`GET /api/calendar` 只接受可选的 `timezone`，省略时使用服务端时区。响应含 `daily`、`scopeRange`、`timezone`、`view.today`、`view.availableClients`、`snapshot`、`version`、`warnings` 和导出页脚所需的 `pricing.updates`、`pricing.unpricedModels`。它遵守启动时的 Agent 和日期限制，`scopeRange` 为该范围内的完整活动边界，`daily` 仅列截至所选时区今天有记录的日期，字段与同范围 `/api/data` 的 `daily` 一致。无记录时返回空数组和两个均为 `null` 的活动边界。
 
 LiteLLM 长上下文估价逐请求选档；同一原始 ID 跨多个实际单价时，`pricing.modelRates` 同样增加 `variableRates: true`、返回 `source: null` 并省略四种单价。只含同一档位的过滤结果输出该档实际单价。模型原始 ID、展示归并和已有字段的单位保持不变，不给标准用量记录增加缓存时长或服务档位字段。
 

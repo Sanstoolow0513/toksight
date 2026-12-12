@@ -2,9 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  dateParts,
   dayKeyToTs,
   eachDay,
   endOfDay,
+  groupingTimezone,
+  localTimezone,
   parseDateArg,
   startOfDay,
   startOfMonth,
@@ -125,6 +128,17 @@ test('explicit IANA zones use their own midnight, independent of the host zone',
   assert.equal(dayKeyToTs('2026-02-29', 'Asia/Shanghai'), null);
   for (const zone of ['', 'not/a-zone', '+08:00', null]) assert.throws(() => validateTimezone(zone), /invalid timezone/);
   assert.equal(validateTimezone('Asia/Shanghai'), 'Asia/Shanghai');
+});
+
+test('only the host timezone can use native Date getters for grouping', () => {
+  const host = localTimezone();
+  const other = host === 'Asia/Shanghai' ? 'America/Los_Angeles' : 'Asia/Shanghai';
+  assert.equal(groupingTimezone(host), undefined);
+  assert.equal(groupingTimezone(other), other);
+  for (const iso of ['2026-03-08T09:59:59Z', '2026-03-08T10:00:00Z', '2026-11-01T08:30:00Z', '2026-11-01T09:30:00Z']) {
+    const ts = Date.parse(iso);
+    assert.deepEqual(dateParts(ts, groupingTimezone(host)), dateParts(ts, host));
+  }
 });
 
 test('explicit zones include complete spring and fall days without splitting hours', () => {

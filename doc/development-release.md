@@ -42,7 +42,7 @@ Next 生产构建始终静态导出，不受 `TOKSIGHT_DEV_API` 影响。源码�
 
 npm 安装包只包含 `package.json`、`bin/`、`src/`、`frontend/out/`、双语 README 和许可证。开发文档保存在仓库中，README 通过 GitHub 链接引用。
 
-`npm run check:package` 会先准备网页构建依赖，再打包到临时目录，检查实际安装的文件，并用 fixture 验证页面、资源、`/api/data` 查询范围/周期、SQLite 备份合并和刷新。Windows 路径和 `C:\\...` fixture 是测试范围的一部分。
+`npm run check:package` 会先准备网页构建依赖，再打包到临时目录，检查实际安装的文件，并用 fixture 验证页面、资源、`/api/data` 查询范围和周期、`/api/calendar` 每日汇总、SQLite 备份合并和刷新。Windows 路径和 `C:\\...` fixture 是测试范围的一部分。
 
 ## 分支与推送
 

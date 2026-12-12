@@ -181,11 +181,18 @@ async function main() {
     const month = await monthResponse.json();
     assert.equal(month.daily.length, 1);
     assert.equal(month.scopeRange.firstAt, Date.parse('2026-08-29T10:00:00Z'));
+    const calendarResponse = await fetch(url + '/api/calendar');
+    assert.equal(calendarResponse.status, 200);
+    const calendar = await calendarResponse.json();
+    assert.deepEqual(calendar.scopeRange, month.scopeRange);
+    assert.deepEqual(calendar.daily, month.daily.filter((row) => row.date <= calendar.view.today));
+    assert.equal(calendar.timezone, month.timezone);
+    assert.equal('sessions' in calendar, false);
     const emptyMonth = await (await fetch(url + '/api/data?period=custom&since=2026-07-01&until=2026-07-31')).json();
     assert.equal(emptyMonth.totals.requests, 0);
     assert.equal(emptyMonth.scopeRange.firstAt, month.scopeRange.firstAt);
     assert.equal((await fetch(url + '/api/config')).status, 404);
-    console.log('OK report periods and scope range: isolated fixtures');
+    console.log('OK report periods, calendar summary and scope range: isolated fixtures');
 
     assert.equal((await fetch(url + '/api/import/cursor', { method: 'POST' })).status, 404);
     assert.equal((await fetch(url + '/api/data?client=cursor')).status, 400);
