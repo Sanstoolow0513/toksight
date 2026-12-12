@@ -1,5 +1,23 @@
 # Agent 采集器
 
+## 客户端与数据目录
+
+运行 `toksight env` 查看实际扫描的路径和读取到的记录数。若会话保存在其他位置，请将对应的环境变量设为新的基目录，不要填单个文件的路径。`~` 表示用户主目录。各客户端具体读取哪些文件，见[用量来源与计数规则](#各来源的计数口径)。
+
+| 客户端 | `--client` 参数 | 默认基目录 | 指定目录的环境变量 |
+| --- | --- | --- | --- |
+| Claude Code | `claude` | `~/.claude` | `CLAUDE_CONFIG_DIR` |
+| Codex CLI | `codex` | `~/.codex` | `CODEX_HOME` |
+| Gemini CLI | `gemini` | `~` | `GEMINI_CLI_HOME` |
+| Antigravity CLI | `antigravity` 或 `agy` | `~/.gemini/antigravity-cli` | `ANTIGRAVITY_CLI_DIR` |
+| Kimi Code | `kimi` | `~/.kimi-code` | `KIMI_CODE_HOME` |
+| OpenCode | `opencode` | `~/.local/share/opencode` | `OPENCODE_PATH` |
+| ZCode | `zcode` | `~/.zcode` | `ZCODE_HOME` |
+
+Gemini CLI 从基目录下的 `.gemini/tmp/` 读取记录，macOS 还会检查 `.cache/.gemini/tmp/`。OpenCode 未设置 `OPENCODE_PATH` 时优先使用 `$XDG_DATA_HOME/opencode`，未设置 `XDG_DATA_HOME` 时才使用表中的默认目录。
+
+npm 上的 `toksight@1.4.0` 尚不支持 Gemini CLI 和 Antigravity CLI。要试用这两个客户端，可在 `dev` 分支的源码根目录运行 `node bin/toksight.js --client gemini,agy`。其他筛选方式见[命令行使用指南](cli.md#筛选工具和日期)。
+
 ## 接入合同
 
 每个 `src/clients/<id>.js` 导出 `id`、`label`、`sourceRoots({ env, home })`、`collect({ env, home, roots })`，最后一个返回 `{ entries, warnings }`。注册到 `src/clients/index.js` 的 `clients` 和 `clientAliases`；增加 `test/fixtures/<id>/`、`test/clients.test.js` 用例，并更新两个 README 的支持列表。记录字段与费用归属见[数据契约](data-contract.md)。

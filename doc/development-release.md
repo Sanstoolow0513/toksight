@@ -1,5 +1,7 @@
 # 开发、验证与发布
 
+项目约定见 [AGENTS.md](../AGENTS.md)，模块分工见[架构与数据流](architecture.md)。
+
 ## 本地命令
 
 在仓库根目录使用 Node 22.x 的 22.15 及以上版本或 Node 23.8 及以上版本：
@@ -24,7 +26,7 @@ Next 生产构建始终静态导出，不受 `TOKSIGHT_DEV_API` 影响。源码�
 
 ## Playwright MCP
 
-仓库的 [`.codex/config.toml`](../.codex/config.toml) 为 Codex 配置项目级 `playwright` MCP 服务，通过 `npx -y @playwright/mcp@latest` 启动。首次下载或检查更新需要网络，启动超时设为 60 秒；它是开发工具，不加入根包或 Web 的依赖。
+可在本地 `.codex/config.toml`（已由 Git 忽略）中为 Codex 配置项目级 `playwright` MCP 服务，通过 `npx -y @playwright/mcp@latest` 启动。首次下载或检查更新需要网络，启动超时可设为 60 秒；它是开发工具，不加入根包或 Web 的依赖。
 
 在 Codex 中信任此项目并重新启动会话后，用 `/mcp` 查看服务；也可在仓库根目录运行 `codex mcp get playwright` 检查配置。浏览器检查前先运行 `npm run web:ci` 和 `npm run web:dev`，再让 Agent 使用 Playwright 打开 `http://127.0.0.1:3000`。默认启动有界面的浏览器，需要无头运行时可在 `args` 中追加 `"--headless"`。
 
@@ -34,11 +36,11 @@ Next 生产构建始终静态导出，不受 `TOKSIGHT_DEV_API` 影响。源码�
 
 | 修改范围 | 检查 |
 | --- | --- |
-| 解析器或标准记录 | 更新对应 fixture、`test/clients.test.js`、[采集器](collectors.md)和双语 README 的支持表；运行 `npm test` |
+| 解析器或标准记录 | 更新对应 fixture、`test/clients.test.js`、[采集器](collectors.md)和双语 README 的支持列表；运行 `npm test` |
 | 日期、聚合、JSON | 保持 CLI JSON 原字段；核对本地时区、DST 与过滤；运行对应 node:test 套件 |
 | SQLite / 导入 / HTTP | 核对事务回滚、重复导入、Host/Origin、跨进程读取；运行 `npm test` 与安装包检查 |
 | Web 布局或交互 | 对照 `design-spec.md`，运行 `npm run web:build`；用户可见改动同步两份 README |
-| CLI 选项、来源、价格或 JSON 形状 | 同步 `README.md` 与 `README.zh-CN.md`，保持两份文档结构大体一致 |
+| CLI 选项、来源、价格或 JSON 形状 | 同步 `README.md` 与 `README.zh-CN.md`，保持两份文档结构大体一致；命令示例与具体规则更新到[对应指南](README.md#使用指南) |
 
 npm 安装包只包含 `package.json`、`bin/`、`src/`、`frontend/out/`、双语 README 和许可证。开发文档保存在仓库中，README 通过 GitHub 链接引用。
 

@@ -1,6 +1,16 @@
-# toksight 开发知识索引
+# toksight 文档索引
 
-这里记录当前实现的内部机制与维护约定。面向用户的安装、选项和使用方式以根目录 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) 为准；视觉和交互验收以 [design-spec.md](../design-spec.md) 为准。实现细节若与本文冲突，以当前代码和测试为准，并同步修正文档。
+工具介绍和快速开始见 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md)。
+
+## 使用指南
+
+- [命令行查询与筛选](cli.md) · [客户端与数据目录](collectors.md#客户端与数据目录) · [查看与导出网页报告](web-report.md#查看与导出报告)
+- [token 统计与缓存命中率](data-contract.md#标准记录) · [费用估算](storage-pricing.md#价格目录与费用归属) · [自定义单价](local-pricing.md#自定义单价)
+- [本地备份与合并](storage-pricing.md#数据库备份) · [GitHub 备份与恢复](github-backup.md) · [JSON 输出](cli.md#json-输出)
+
+## 开发与维护
+
+视觉和交互验收以 [design-spec.md](../design-spec.md) 为准。实现细节若与文档冲突，以当前代码和测试为准，并同步修正文档。
 
 | 想查什么 | 文档 | 主要代码 |
 | --- | --- | --- |

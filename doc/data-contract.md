@@ -2,6 +2,10 @@
 
 ## 标准记录
 
+报告中的 token 总量是新鲜输入、缓存读取、缓存写入和输出之和。推理 token 已包含在输出中，不重复计算。
+
+缓存命中率表示提示词中有多少 token 来自缓存。例如，200 个新鲜输入 token 加上 800 个缓存读取 token，命中率为 `800 / (200 + 800) = 80%`。缓存写入和输出都不参与计算。
+
 每个解析器的记录具有以下必需字段；`src/dbtransfer.js` 也按这些字段验证导入：
 
 | 字段 | 含义 |
@@ -13,7 +17,7 @@
 | `costUsd` | 美元费用或 `null`；除可信自报费用外，由 `src/collect.js` 调用 `computeCost` 计算 |
 | `directory`, `title` | 可空会话上下文 |
 
-新鲜输入不包含缓存读取。缓存命中率是 `cacheReadTokens / (inputTokens + cacheReadTokens)`；缓存写入不进入分母。token、费用和模型按每条请求归属；同一会话换模型时会拆到对应模型。`reasoningTokens` 是输出的一部分，不再额外计价。可空的 sessionId 不产生会话明细。
+新鲜输入不包含缓存读取。缓存命中率是 `cacheReadTokens / (inputTokens + cacheReadTokens)`，分母为零时返回 `null`。token、费用和模型按每条请求归属；同一会话换模型时会拆到对应模型。`reasoningTokens` 不额外计价。缺少 `sessionId` 的记录不产生会话明细。
 
 ## 日期与范围
 
@@ -28,13 +32,17 @@ Web 查询 `period` 接受 `all`、`today`、`7d`、`30d`、`month`、`custom`�
 
 ## JSON 形状
 
-`GET /api/calendar` 只接受可选的 `timezone`，省略时使用服务端时区。响应含 `daily`、`scopeRange`、`timezone`、`view.today`、`view.availableClients`、`snapshot`、`version`、`warnings` 和导出页脚所需的 `pricing.updates`、`pricing.unpricedModels`。它遵守启动时的 Agent 和日期限制，`scopeRange` 为该范围内的完整活动边界，`daily` 仅列截至所选时区今天有记录的日期，字段与同范围 `/api/data` 的 `daily` 一致。无记录时返回空数组和两个均为 `null` 的活动边界。
-
-LiteLLM 长上下文估价逐请求选档；同一原始 ID 跨多个实际单价时，`pricing.modelRates` 同样增加 `variableRates: true`、返回 `source: null` 并省略四种单价。只含同一档位的过滤结果输出该档实际单价。模型原始 ID、展示归并和已有字段的单位保持不变，不给标准用量记录增加缓存时长或服务档位字段。
+命令行示例见[导出 JSON 报告](cli.md#json-输出)。
 
 报告命令的 `--json` 由 `src/payload.js` 构造：元信息 `tool`、`version`、`generatedAt`、`range`、`clientsFilter`，以及 `totals`、`cacheHitRate`、`clients`、`models`、`daily`、`monthly`、`sessions`、`pricing`、`warnings`。`pricing` 有 `sources`、`configDir`、`unpricedModels`、`updates`、`modelRates`。`clients` 每项的总量和命中率都从过滤后的记录计算。`models` 按客户端和展示名聚合，并保留原始 `modelIds`；价格细节仍在 `modelRates` 按原始 ID 输出。`refresh --json` 返回数据库刷新状态，不是报告载荷。
 
-`GET /api/data` 保留这份报告载荷，额外提供：
+LiteLLM 长上下文估价逐请求选档；同一原始 ID 跨多个实际单价时，`pricing.modelRates` 同样增加 `variableRates: true`、返回 `source: null` 并省略四种单价。只含同一档位的过滤结果输出该档实际单价。模型原始 ID、展示归并和已有字段的单位保持不变，不给标准用量记录增加缓存时长或服务档位字段。
+
+### 网页报告字段
+
+`GET /api/calendar` 只接受可选的 `timezone`，省略时使用服务端时区。响应含 `daily`、`scopeRange`、`timezone`、`view.today`、`view.availableClients`、`snapshot`、`version`、`warnings` 和导出页脚所需的 `pricing.updates`、`pricing.unpricedModels`。它遵守启动时的 Agent 和日期限制，`scopeRange` 为该范围内的完整活动边界，`daily` 仅列截至所选时区今天有记录的日期，字段与同范围 `/api/data` 的 `daily` 一致。无记录时返回空数组和两个均为 `null` 的活动边界。
+
+`GET /api/data` 保留命令行报告的字段，额外提供：
 
 - 基础 Web 聚合：`heatmap`、`trend`、`trend7`、`trend90`、`trendByAgent`、`hourly`、`today`、`last7Days`、`last30Days`、`thisMonth`、`activeDays`、`streaks`、`peakDay`、`topSessions`、`longestSession`、`activityRange`、`timezone`。
 - 快照/选择：`snapshot`、`view`、`scopeRange`、`selection`。`selection` 的趋势/热力图最多呈现最后 366 天，`totals` 与 `comparison` 仍用完整请求范围。
