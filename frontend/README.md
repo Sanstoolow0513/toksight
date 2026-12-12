@@ -20,6 +20,8 @@ npm run check:package
 
 `frontend:build` 导出到 `frontend/out/`。根包零运行时依赖，网页依赖仅在本目录。`web:*` 命令为兼容入口，也使用本目录；旧 `web/` 已移除。
 
+[`next.config.mjs`](./next.config.mjs) 将 `experimental.agentUpgrade` 设为 `security`。当前版本受安全公告影响时，`next dev` 和 `next build` 会提示升级，不会自动修改依赖。
+
 - `components/Workspace.jsx`：顶部工具栏（含 `PageActions` 页面操作）、侧栏与四个页面。
 - `lib/useWorkspace.js`：筛选、时区、刷新、价格状态和导入 / 导出流程。
 - `components/ActivityChart.jsx`、`TokenBreakdown.jsx`：本地小时用量与 Token 构成。
