@@ -1,4 +1,3 @@
-/** @type {import('next').NextConfig} */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants.js';
@@ -12,13 +11,19 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 // the address of a running `toksight web --api-only` and /api/* is proxied
 // there, so the dashboard can be developed against live local data.
 export default function nextConfig(phase) {
+  /** @type {import('next').NextConfig} */
+  const baseConfig = {
+    turbopack: { root },
+    experimental: { agentUpgrade: 'security' },
+  };
+
   // Build output must not depend on a leftover development environment variable.
   if (phase !== PHASE_DEVELOPMENT_SERVER) {
-    return { turbopack: { root }, output: 'export' };
+    return { ...baseConfig, output: 'export' };
   }
   const devApi = process.env.TOKSIGHT_DEV_API || 'http://127.0.0.1:4729';
   return {
-    turbopack: { root },
+    ...baseConfig,
     async rewrites() {
       return [{ source: '/api/:path*', destination: `${devApi}/api/:path*` }];
     },

@@ -2,6 +2,15 @@
 
 可选功能：在 Web 设置页手动把完整用量数据库快照备份到用户自己的**私有** GitHub 仓库，需要时下载并合并回本机。面向单用户、单机的手动操作：没有设备 ID、多设备冲突处理或自动同步；CLI 暂不提供对应命令。
 
+## 备份与恢复步骤
+
+1. 准备一个私有仓库。备份可能包含会话标题和项目目录，请确认仓库的访问范围。
+2. 在网页报告的**设置 → GitHub 备份**中填写 `owner/repo`。确认页面检测到的令牌可访问该仓库，或填写有该仓库 Contents 读写权限的令牌，然后点击**保存**。令牌来源见[设置与令牌](#设置与令牌)。
+3. 要包含最新会话，先回到报告页点击**刷新**。然后在设置页选择**备份到 GitHub**，替换仓库中上一次的备份。
+4. 恢复时选择**从 GitHub 恢复**，核对仓库后点击**下载并合并**。本地记录会保留，重复记录只计一次。
+
+使用 `--offline` 启动时不能访问 GitHub，可改用[本地文件备份](storage-pricing.md#数据库备份)。
+
 ## 模块与数据流
 
 - `src/ghsync.js`：GitHub CLI 令牌检测（`createGhProbe` / `createGhRunner`）、零依赖 GitHub REST 客户端（内置 `fetch`，可注入 `fetchImpl` / `apiBase` 供测试），以及 `createGitHubBackup({ env, home, database, fetchImpl, now, offline })` 返回的 `status` / `configure` / `upload` / `restore`。

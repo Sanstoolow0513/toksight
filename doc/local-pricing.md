@@ -1,5 +1,26 @@
 # 本机价格库
 
+## 自定义单价
+
+运行 `toksight env`，在输出的 `config:` 目录下创建或编辑 `pricing.json`。默认路径为 `~/.config/toksight/pricing.json`。设置了 `XDG_CONFIG_HOME` 时，目录为 `$XDG_CONFIG_HOME/toksight/`；`TOKSIGHT_CONFIG_DIR` 可直接指定目录，优先级最高。
+
+把 `my-model` 换成用量记录中的模型 ID。以下示例的单位是**美元/百万 token**：
+
+```json
+{
+  "my-model": {
+    "input": 3,
+    "output": 15,
+    "cacheRead": 0.3,
+    "cacheWrite": 3.75
+  }
+}
+```
+
+`input` 和 `output` 是必填的输入、输出单价。`cacheRead` 和 `cacheWrite` 分别是缓存读取和写入单价，省略时按输入单价计算。自定义单价优先于公开单价，不替换客户端已上报的可信费用。
+
+保存后重新运行报告命令，或在网页上点击**刷新**。可用 `toksight env --offline` 检查 `user overrides` 是否显示 `loaded`。如果要让自定义提供商使用原厂价格，参见[提供商映射](#提供商映射)。
+
 ## 初始化与更新
 
 Web 首次启动离线建立用量快照，`PriceSetup` 引导下载 LiteLLM 价格或使用本地价格继续。
@@ -22,7 +43,8 @@ updating、warnings。models 由 src/pricegroups.js 生成：同来源、同渠�
 页面显示美元/百万 token，只展示 models 的当前单价，默认只看用过的模型；历史仍保存在库中并用于计费。
 
 自动更新使用可清理、unref 的小时定时器，也在启动和报告读取时检查。成功价格七天到期，失败一小时后重试。
-手动更新强制检查；并发自动/手动更新共享任务。关闭服务停止定时器，并防止未完成下载写入已关闭数据库。
+手动更新强制检查；并发自动/手动更新共享任务。`/api/calendar` 和 `/api/data` 都在读取快照前等待正在进行的价格更新，避免日历和选区详情在自动更新时使用不同的价格。
+关闭服务停止定时器，并防止未完成下载写入已关闭数据库。
 更新不扫描 Agent 文件，结果在 SQLite 事务中提交。
 
 ## 第一方 LiteLLM 目录

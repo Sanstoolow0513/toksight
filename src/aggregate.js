@@ -1,5 +1,5 @@
 import { reportModelName } from './pricecatalog.js';
-import { dateKey } from './dates.js';
+import { dateKey, groupingTimezone } from './dates.js';
 
 export function summarize(entries) {
   const t = {
@@ -113,18 +113,20 @@ export function byClient(entries) {
 }
 
 export function byDay(entries, timeZone) {
+  const zone = groupingTimezone(timeZone);
   const rows = group(
     entries,
-    (e) => localDate(e.timestamp, timeZone),
+    (e) => localDate(e.timestamp, zone),
     () => ({}),
   );
   return rows.sort((a, b) => (a.key === 'unknown' ? 1 : b.key === 'unknown' ? -1 : a.key.localeCompare(b.key)));
 }
 
 export function byMonth(entries, timeZone) {
+  const zone = groupingTimezone(timeZone);
   const rows = group(
     entries,
-    (e) => localMonth(e.timestamp, timeZone),
+    (e) => localMonth(e.timestamp, zone),
     () => ({}),
   );
   return rows.sort((a, b) => (a.key === 'unknown' ? 1 : b.key === 'unknown' ? -1 : a.key.localeCompare(b.key)));

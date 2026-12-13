@@ -15,7 +15,22 @@ SQLite data_version 发现其他进程提交。普通 CLI 仍由 collectAll 读�
 
 ## 数据库备份
 
-设置页的 GitHub 备份复用同一导出与合并路径，细节见[GitHub 备份](github-backup.md)。
+在网页报告的**设置**页选择**导出数据库**或**导入数据库**。要把最新会话也备份下来，先在报告页点击**刷新**。也可以在命令行操作：
+
+```sh
+toksight refresh                   # 读取最新会话
+toksight export-db backup.sqlite   # 导出到新文件，不覆盖已有文件
+```
+
+将备份文件复制到目标电脑后，在文件所在目录运行：
+
+```sh
+toksight import-db backup.sqlite
+```
+
+备份包含所有日期、所有客户端的用量，不受当前报告筛选条件限制。导入会保留本地记录，相同记录只计一次。备份中可能包含会话标题和项目目录，请妥善保管。也可以[手动备份到私有 GitHub 仓库](github-backup.md)。
+
+### 导出与合并规则
 
 CLI export-db / import-db 对应 Web GET /api/export/db / POST /api/import/db。
 导出用 VACUUM INTO 生成含已提交 WAL 数据的独立 SQLite。导入上限 256 MB；先验证文件头、schema、版本、
@@ -32,10 +47,14 @@ occurrence 序号保留相同请求的多次出现，防止重叠备份双算。
 
 ## 价格目录与费用归属
 
-- 可信自报金额优先；其余先用用户 pricing.json，再使用本机保存的第一方 LiteLLM 价。没有可靠价格时保留 token，费用为 null。
+参考费用不一定等于实际账单，尤其是使用订阅套餐时。toksight 优先采用客户端上报的可信金额；未上报时，先查[自定义单价](local-pricing.md#自定义单价)，再查 LiteLLM 收录的模型厂商 API 单价。没有可靠单价的请求仍计入 token 总量，费用为 `null`，不计入金额汇总。
+
+### 价格匹配规则
+
 - src/firstparty.js 同时校验提供商和模型归属，防止旧缓存、历史或备份恢复转售价格。来源统一为 litellm，provider 表示原厂渠道。
 - src/pricecatalog.js 将原始计价键与展示 modelId 分离。同来源先精确原名，再尝试提供商前缀/唯一后缀和日期别名；不剥离 ft: 等计费前缀。同模型、同提供商的日期别名仅在完整费率一致时合并。
 - Kimi Code 的 kimi-code/k3、kimi-code/k3-256k 使用 moonshot/kimi-k3 参考别名，保留原始用量 ID。精确端点和用户覆盖优先，不使用第三方 K3 报价；滚动端点不推断历史底层模型。
+- Antigravity CLI 的 Gemini 模型在同一来源内先查完整 ID，再尝试去除末尾的 `-low`、`-medium`、`-high` 或 `-xhigh`。基础模型使用用户覆盖或 Google 第一方价，用量记录保留完整 ID。
 - 四类 USD/token 费率为 input、output、cacheRead、cacheWrite。缓存价缺失退回输入价，costCoverage 披露受影响请求。缓存读取不计入新鲜输入，缓存写入不进入命中率分母。
 - src/contextpricing.js 解析标准 `*_above_N_tokens` / `*_above_Nk_tokens` 字段及 `tiered_pricing` 连续范围表，以单次 input + cacheRead + cacheWrite 选择最高阈值；输出和会话累计量不参与。xAI 阈值包含边界。档位缺少输出/缓存价沿用已公布基础价；基础缓存价也缺失时使用档位输入价。不推断缓存时长、Priority、Flex、Batch 条件。
 - model_prices.metadata_json 保存 contextTiers 与 maxInputTokens / maxTokens 等可选元数据，encodePriceMetadata / decodePriceRecord 统一编码和校验。上下文上限只作展示，priceSignature 不包含它们，因此只改上限不会产生价格历史修订。备份验证非负费率、阈值和回退标志；旧库无元数据时使用基础价。

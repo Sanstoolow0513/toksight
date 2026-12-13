@@ -1,5 +1,18 @@
 # Web 服务与报告页
 
+## 查看与导出报告
+
+运行 `toksight web --open`，浏览器会打开本地报告，默认地址为 `http://127.0.0.1:4729`。首次使用时，选择**获取价格并开始**下载公开单价，或选择**使用本地价格继续**。不希望联网更新价格时，用 `toksight web --open --offline` 启动。按 Ctrl+C 停止服务。
+
+- **今天**：查看每小时的 token 用量或参考费用。展开某个 Agent 查看各模型，点击明细按钮查看单价。页面下方还有会话列表和近 30 天的趋势。
+- **日历**：点击一天、拖选多天或点击周数选择整周。按住 Ctrl（macOS 上为 ⌘）点击可增减日期。选好后可按 Agent、模型查看用量，或切换到会话列表。
+- **刷新**：重新读取本机记录，把新会话计入报告。仅在浏览器中重新加载页面不会扫描新会话。
+- **导出图片**：将今天页或日历选区的报告保存为 PNG。图片可能包含会话标题和项目目录，分享前请检查。
+- **价格**：查看模型单价，点击**更新单价**获取最新价格。更新价格不会重新读取会话。详见[本机价格库](local-pricing.md)。
+- **设置**：更改统计时区、语言和配色，或[备份与恢复用量](storage-pricing.md#数据库备份)。
+
+网页报告截图（使用模拟数据）：[简体中文](images/dashboard-zh-CN.png) · [English](images/dashboard-en.png)。
+
 ## HTTP 与安全边界
 
 `src/webserver.js` 默认绑定 `127.0.0.1:4729`，使用 Node 内置 `node:http`，页面来自 `frontend/out/`。未构建 `index.html` 时 `/` 显示内置构建指引，API 仍可用。`frontend/out/_next/` 的非 HTML 静态资源用 immutable 缓存，其他资源 `no-cache`；路径越界返回 403。未定义的 `/api/*` 返回 JSON 404。`--api-only` 不托管静态页面。
@@ -7,6 +20,7 @@
 | 路由 | 方法 | 作用 |
 | --- | --- | --- |
 | `/api/data` | GET/HEAD | 从已提交快照生成筛选后的报告；参数见[数据契约](data-contract.md) |
+| `/api/calendar` | GET/HEAD | 日历左栏所用的历史范围与每日用量；可选参数为 `timezone` |
 | `/api/refresh` | POST | 重扫 Agent 并事务替换快照 |
 | `/api/prices/update` | POST | 本机强制下载 LiteLLM 第一方价格 |
 | `/api/prices/reset` | POST | 清除价格、历史及下载缓存，返回建库引导，保留用量与导入；本服务忙时返回 409 |
@@ -52,7 +66,9 @@ Tokens 与费用在昨日有非零基数时展示相对变化，文案明确比�
 会话初始五条，可展开 API 返回的前十条，显示当前数量和总会话数；PNG 捕获当前展开状态。
 
 日历使用 `CalendarView`，两栏 `minmax(--cal-col-min, --cal-col) 1fr` 占满视口剩余高度（页面不滚动），≤1200px 改为上下堆叠（日历 70vh）。
-`Calendar`（日历栏）一次请求全部历史（`since=<首个记录日>&until=<今天>`，首日来自 `scopeRange.firstAt`），按月渲染记忆化的 `MonthBlock`（`role="grid"`，周一开始，月标题吸顶）；第 8 列为 ISO 周单元（`isoWeek` / `weekLabelParts`，跨月的周在两个月块里都显示整周合计，未来日不计）。热度为 `heatLevel(value, heatMax(全部历史))`，滚动时色阶不变。
+`Calendar`（日历栏）通过 `/api/calendar` 一次获取历史边界与每日用量，与右栏选区请求并行。服务端按请求从已提交快照计算每日用量，不生成全历史的完整报告，也不跨请求缓存日历汇总。切换选区只请求 `/api/data`。在同一次完整报告请求中，趋势图、按 Agent 拆分的趋势、热力图和选区图表共用一次按日分组的结果。
+
+左栏从 `scopeRange.firstAt` 所在月份开始，按月渲染记忆化的 `MonthBlock`（`role="grid"`，周一开始，月标题吸顶）；第 8 列为 ISO 周单元（`isoWeek` / `weekLabelParts`，跨月的周在两个月块里都显示整周合计，未来日不计）。热度为 `heatLevel(value, heatMax(全部历史))`，滚动时色阶不变。
 缩放两级（大 / 紧凑），由按钮、Ctrl/⌘ + 滚轮（累计 40）、双指捏合（1.25 / 0.8）或 `+` / `-` 切换，用 `el.animate` 做 FLIP（360ms，锚点日保持原位，动画中忽略新请求，减少动态效果时直接切换），级别存入 prefs。
 选择规则：单击单选、拖动（指针捕获，距边缘 48px 自动滚动）、Shift 区间、Ctrl/⌘ 增减（至少保留一天）、单击周数选整周（Ctrl/⌘ 追加）、Esc 回到今天；未来日不可选。键盘使用 roving tabindex：方向键 ±1 / ±7 天（大档在行尾右移到周单元，周单元上下移动到相邻周行）、Shift+方向键扩展区间、Home / End、PageUp / PageDown、Enter / 空格、Ctrl+空格。悬停或键盘聚焦显示日 / 周提示，拖动时隐藏。
 `CalendarDetail`（详情栏）通过 `useSelectionReport` 请求选区：连续区间用 `since` / `until`，不连续时追加 `days=`。头部、四项数字与说明行；单日显示时段条；“用量拆分”按 Agent（`agentRows`）与按模型（`mergedModelRows`，同模型跨 Agent 合并、提示列出 Agent），可切换为会话列表（复用 `SessionRow`）。拆分 / 会话的滚动区 `.dcard-body` 是 `tabIndex=0` 的 `role="region"`（`aria-label` 为 `splitRegion` / `sessionsRegion`），可用键盘聚焦滚动，焦点环画在区域内侧。日格与周单元的焦点环偏移 `--focus-offset-sel`（3px）；选中日获得焦点时选中框改由外圈 `box-shadow` 绘制，焦点环始终在选中框之外。
