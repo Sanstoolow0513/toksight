@@ -6,7 +6,7 @@ toksight tracks **token usage, estimated cost, and cache hit rate** across your 
 
 toksight reads your existing session history without modifying it. You don’t need an API key, and your usage data stays on your machine by default.
 
-**Supported agents:** Claude Code, Codex CLI, Kimi Code, OpenCode, ZCode, Gemini CLI, and Antigravity CLI. The last two were added after v1.4.0.
+**Supported agents:** Claude Code, Codex CLI, Kimi Code, OpenCode, and ZCode. Starting with v1.4.1, toksight also supports Gemini CLI and Antigravity CLI.
 
 ## Quick start
 

@@ -6,7 +6,7 @@ toksight 把多个 AI 编程工具的 **token 用量、参考费用和缓存命�
 
 toksight 直接读取已有的会话记录，不修改原文件。用量数据默认保存在本机，查看报告无需 API 密钥。
 
-**支持的工具**：Claude Code、Codex CLI、Kimi Code、OpenCode、ZCode，以及 v1.4.0 发布后新增的 Gemini CLI 和 Antigravity CLI。
+**支持的工具**：Claude Code、Codex CLI、Kimi Code、OpenCode 和 ZCode。从 v1.4.1 起，toksight 还支持 Gemini CLI 和 Antigravity CLI。
 
 ## 快速开始
 

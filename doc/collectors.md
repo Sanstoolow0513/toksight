@@ -16,7 +16,7 @@
 
 Gemini CLI 从基目录下的 `.gemini/tmp/` 读取记录，macOS 还会检查 `.cache/.gemini/tmp/`。OpenCode 未设置 `OPENCODE_PATH` 时优先使用 `$XDG_DATA_HOME/opencode`，未设置 `XDG_DATA_HOME` 时才使用表中的默认目录。
 
-npm 上的 `toksight@1.4.0` 尚不支持 Gemini CLI 和 Antigravity CLI。要试用这两个客户端，可在 `dev` 分支的源码根目录运行 `node bin/toksight.js --client gemini,agy`。其他筛选方式见[命令行使用指南](cli.md#筛选工具和日期)。
+从 v1.4.1 起，运行 `npx toksight --client gemini,agy` 即可查看 Gemini CLI 和 Antigravity CLI 的用量。其他筛选方式见[命令行使用指南](cli.md#筛选工具和日期)。
 
 ## 接入合同
 
