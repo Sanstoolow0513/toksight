@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useToasts } from '@/components/Toasts';
 import { useCalendarReport, useRangeReport, useReport, useSelectionReport } from '@/lib/useReport';
-import { dayKey, detectedTimezone, isContiguous, periodKey, quickPeriod, shiftDay, validTimezone } from '@/lib/period';
+import { dayKey, detectedTimezone, eachDayKey, isContiguous, periodKey, quickPeriod, shiftDay, validTimezone } from '@/lib/period';
 import { fmtBytes, fmtInt } from '@/lib/format';
 import { DEFAULT_LOCALE, t } from '@/lib/i18n';
 import { exportReportImage } from '@/lib/exportImage';
@@ -111,7 +111,7 @@ export function useWorkspace() {
   }, [warningText, pushToast]);
   const clientList = report.data?.view?.availableClients ?? history.data?.view?.availableClients;
   const labels = useMemo(() => new Map((clientList ?? []).map((c) => [c.id, c.label])), [clientList]);
-  const agentLabel = useCallback((id) => labels.get(id) ?? id, [labels]);
+  const agentLabel = useCallback((id) => id === 'xai' ? tx('xaiProducts') : labels.get(id) ?? id, [labels, tx]);
   const onTheme = (value) => { prefs.writeTheme(value); setTheme(value); };
   const onLocale = (value) => { prefs.writeLocale(value); setLocale(value); };
   const onTimezone = (value) => {
@@ -181,6 +181,19 @@ export function useWorkspace() {
       if (body.warnings?.length) pushToast({ key: 'prices', tone: 'warn', message: ['priceUpdateWarnings', { count: body.warnings.length }], details: { items: body.warnings } });
       setRefreshRevision((n) => n + 1);
     } catch { /* The setup panel retains the error and allows retry. */ }
+  };
+  const onXaiImported = ({ imported, duplicates, firstAt, latestAt }) => {
+    pushToast({ key: 'xai', tone: 'success', message: [duplicates ? 'xaiImportDuplicates' : 'xaiImportSuccess', {
+      n: fmtInt(imported), duplicates: fmtInt(duplicates),
+    }] });
+    if (firstAt != null && latestAt != null) {
+      const start = dayKey(new Date(firstAt), timezone);
+      const end = dayKey(new Date(Math.min(latestAt, Date.now())), timezone);
+      setSelection(eachDayKey(start, end));
+      setAnchor(end);
+      setView('calendar');
+    }
+    setRefreshRevision((n) => n + 1);
   };
   const onSelectDatabase = (file) => {
     setDatabaseError(null);
@@ -273,7 +286,7 @@ export function useWorkspace() {
     busy, refreshing, updatingPrices, exporting, canExport, refreshRevision,
     databaseBusy, databaseFile, databaseError, priceResetOpen, priceResetError, toasts, tx,
     onTheme, onLocale, onTimezone, onToggleAgent, onRefresh, onUpdatePrices, onSelect, onCalendarZoom,
-    onResetPrices, onSetup, onSelectDatabase, onImportDatabase, onExportDatabase,
+    onResetPrices, onSetup, onXaiImported, onSelectDatabase, onImportDatabase, onExportDatabase,
     onExport, setPriceResetOpen, setPriceResetError, setDatabaseFile,
     backup, onBackupSave, onBackupUpload, onBackupConfirm, onBackupCancel, onBackupRestore,
   };

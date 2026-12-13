@@ -1,12 +1,12 @@
 import { useMemo, useRef } from 'react';
-import { DatabaseBackup, DatabaseZap, Globe2, Monitor, Moon, Palette, Sun } from 'lucide-react';
+import { DatabaseBackup, DatabaseZap, FileUp, Globe2, Monitor, Moon, Palette, Sun } from 'lucide-react';
 import { Button, Field, Panel, Segmented } from './ui';
 import { timezoneOptions } from '@/lib/period';
 import { fmtDateTime } from '@/lib/format';
 import GitHubBackup from './GitHubBackup';
 
 export default function Settings({ tx, timezone, timezonePref, systemZone, onTimezone, now, loading, theme, locale, onTheme, onLocale,
-  databaseBusy, onImportDatabase, onExportDatabase, backup, onBackupSave, onBackupUpload, onBackupRestore }) {
+  databaseBusy, onImportXai, onImportDatabase, onExportDatabase, backup, onBackupSave, onBackupUpload, onBackupRestore }) {
   const databaseInput = useRef(null);
   const zones = useMemo(() => timezoneOptions(timezone), [timezone]);
   return <div className="settings-content">
@@ -29,8 +29,13 @@ export default function Settings({ tx, timezone, timezonePref, systemZone, onTim
       </div>
     </Panel>
     <Panel className="settings-section" level={2} icon={<DatabaseBackup size={18} aria-hidden="true" />} title={tx('databaseActions')} note={tx('databaseDescription')}>
-      <input ref={databaseInput} type="file" className="visually-hidden" tabIndex={-1} accept=".sqlite,.sqlite3,.db,application/vnd.sqlite3" aria-label={tx('importDatabase')}
+      <input hidden ref={databaseInput} type="file" accept=".sqlite,.sqlite3,.db,application/vnd.sqlite3"
         onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ''; if (file) onImportDatabase(file); }} />
+      <div className="settings-row"><div><h3>{tx('xaiProducts')}</h3><p>{tx('xaiCsvHint')}</p></div>
+        <Button disabled={loading} icon={<FileUp size={15} aria-hidden="true" />} aria-haspopup="dialog" onClick={onImportXai}>
+          {tx('importXaiCsv')}
+        </Button>
+      </div>
       <div className="settings-row"><div><h3>{tx('exportDatabase')}</h3><p>{tx('databaseAllHint')}</p></div>
         <Button disabled={loading} loading={databaseBusy === 'export'} icon={<DatabaseBackup size={15} />} onClick={onExportDatabase}>
           {tx(databaseBusy === 'export' ? 'exportingDatabase' : 'exportDatabase')}

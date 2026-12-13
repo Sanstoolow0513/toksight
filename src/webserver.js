@@ -10,6 +10,7 @@ import { isIP } from 'node:net';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { MAX_DATABASE_BYTES } from './dbtransfer.js';
+import { MAX_XAI_BYTES } from './clients/xai.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -48,16 +49,16 @@ async function readSetupBody(req, kind = 'setup', code = 'BAD_SETUP') {
   catch { const err = new Error(`invalid ${kind} JSON`); err.status = 400; err.code = code; throw err; }
 }
 
-async function readDatabaseBody(req) {
-  const fail = () => Object.assign(new Error('Database is larger than 256 MB'), { status: 413, code: 'DATABASE_TOO_LARGE' });
-  if (Number(req.headers['content-length']) > MAX_DATABASE_BYTES) { req.resume(); throw fail(); }
+async function readImportBody(req, limit, code, message) {
+  const fail = () => Object.assign(new Error(message), { status: 413, code });
+  if (Number(req.headers['content-length']) > limit) { req.resume(); throw fail(); }
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size <= MAX_DATABASE_BYTES) chunks.push(chunk);
+    if (size <= limit) chunks.push(chunk);
   }
-  if (size > MAX_DATABASE_BYTES) throw fail();
+  if (size > limit) throw fail();
   return Buffer.concat(chunks);
 }
 
@@ -232,7 +233,7 @@ export function createWebServer({
     // 127.0.0.1 is still remoteAddress-loopback, but its Host header is not.
     const localHostHeader = isLocalHostHeader(req.headers.host);
 
-    if (['/api/data', '/api/calendar', '/api/refresh', '/api/prices', '/api/prices/update', '/api/prices/reset', '/api/prices/status', '/api/setup', '/api/import/db', '/api/export/db', ...SYNC_ROUTES].includes(pathname)) {
+    if (['/api/data', '/api/calendar', '/api/refresh', '/api/prices', '/api/prices/update', '/api/prices/reset', '/api/prices/status', '/api/setup', '/api/import/db', '/api/import/xai', '/api/export/db', ...SYNC_ROUTES].includes(pathname)) {
       // Loopback-bound servers (the default) reject foreign Host headers;
       // a user who deliberately binds --host 0.0.0.0 exposes the dashboard
       // to the LAN on purpose, so the Host check would only break that.
@@ -248,6 +249,7 @@ export function createWebServer({
       const prices = pathname === '/api/prices';
       const setup = pathname === '/api/setup';
       const importingDb = pathname === '/api/import/db';
+      const importingXai = pathname === '/api/import/xai';
       const exportingDb = pathname === '/api/export/db';
       // GitHub backup routes handle a saved token and push usage history, so
       // they are served only to clients on this machine, even with --host 0.0.0.0.
@@ -259,7 +261,7 @@ export function createWebServer({
         sendJson(res, 403, { error: 'GitHub backup is only available from this computer', code: 'SYNC_LOCAL_ONLY' }, req.method);
         return;
       }
-      const writing = refresh || priceUpdate || priceReset || setup || importingDb || syncConfig || syncUpload || syncRestore;
+      const writing = refresh || priceUpdate || priceReset || setup || importingDb || importingXai || syncConfig || syncUpload || syncRestore;
       const allowed = writing ? req.method === 'POST' : req.method === 'GET' || req.method === 'HEAD';
       if (!allowed) {
         sendJson(res, 405, { error: 'method not allowed', code: 'METHOD_NOT_ALLOWED' }, req.method, { allow: writing ? 'POST' : 'GET, HEAD' });
@@ -271,7 +273,7 @@ export function createWebServer({
       }
       try {
         if ((calendar && !getData.calendar) || (priceReset && !getData.resetPrices) || (refresh && !getData.refresh) || (priceUpdate && !getData.updatePrices) ||
-          (importingDb && !getData.importDatabase) || (exportingDb && !getData.exportDatabase) || (setup && !getData.setup) || (priceStatus && !getData.priceStatus) || (prices && !getData.prices)
+          (importingDb && !getData.importDatabase) || (importingXai && !getData.importXai) || (exportingDb && !getData.exportDatabase) || (setup && !getData.setup) || (priceStatus && !getData.priceStatus) || (prices && !getData.prices)
           || (syncStatus && !getData.syncStatus) || (syncConfig && !getData.syncConfig) || (syncUpload && !getData.syncUpload) || (syncRestore && !getData.syncRestore)) {
           sendJson(res, 501, { error: 'operation is not configured', code: 'NOT_IMPLEMENTED' }, req.method);
           return;
@@ -287,7 +289,9 @@ export function createWebServer({
           : syncUpload ? await getData.syncUpload() : syncRestore ? await getData.syncRestore()
           : priceReset ? await getData.resetPrices() : refresh ? await getData.refresh() : priceUpdate ? await getData.updatePrices()
           : setup ? await getData.setup(await readSetupBody(req)) : priceStatus ? await getData.priceStatus() : prices ? await getData.prices(url.searchParams)
-          : importingDb ? await getData.importDatabase(await readDatabaseBody(req)) : calendar ? await getData.calendar(url.searchParams) : await getData(url.searchParams);
+          : importingDb ? await getData.importDatabase(await readImportBody(req, MAX_DATABASE_BYTES, 'DATABASE_TOO_LARGE', 'Database is larger than 256 MB'))
+          : importingXai ? await getData.importXai(await readImportBody(req, MAX_XAI_BYTES, 'XAI_TOO_LARGE', 'xAI CSV is larger than 32 MB'), url.searchParams)
+          : calendar ? await getData.calendar(url.searchParams) : await getData(url.searchParams);
         sendJson(res, 200, payload, req.method);
       } catch (err) {
         // 404 and 502 come only from GitHub backup (no remote backup / GitHub or network failure).

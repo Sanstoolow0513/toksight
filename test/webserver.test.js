@@ -343,6 +343,32 @@ test('start() rejects with a friendly error when the port is taken', async () =>
   });
 });
 
+test('xAI CSV preview and import enforce method, host, origin and body limits', async () => {
+  const calls = [];
+  const getData = Object.assign(async () => payload, {
+    importXai(bytes, params) { calls.push([bytes.toString(), params.toString()]); return { imported: 0 }; },
+  });
+  await withServer({ getData }, async (url) => {
+    const port = Number(new URL(url).port);
+    for (const query of ['?preview=1', '?products=cursor']) {
+      const route = '/api/import/xai' + query;
+      const get = await fetch(url + route);
+      assert.equal(get.status, 405);
+      assert.equal(get.headers.get('allow'), 'POST');
+      for (const headers of [{ Origin: 'https://evil.example' }, { 'Sec-Fetch-Site': 'cross-site' }]) {
+        assert.equal((await fetch(url + route, { method: 'POST', body: 'bad', headers })).status, 403);
+      }
+      assert.match(await rawRequest(port, rawGet(route, 'evil.example')), /HTTP\/1.1 403/);
+      const posted = await fetch(url + route, { method: 'POST', headers: { Origin: url }, body: 'csv' });
+      assert.equal(posted.status, 200);
+      assert.equal(posted.headers.get('cache-control'), 'no-store');
+    }
+    const oversized = await rawRequest(port, 'POST /api/import/xai HTTP/1.1\r\nHost: localhost\r\nContent-Length: 33554433\r\nConnection: close\r\n\r\n');
+    assert.match(oversized, /HTTP\/1.1 413/);
+    assert.deepEqual(calls, [['csv', 'preview=1'], ['csv', 'products=cursor']]);
+  });
+});
+
 test('retired Cursor import endpoint is unavailable', async () => {
   await withServer({}, async (url) => {
     for (const method of ['GET', 'POST']) {

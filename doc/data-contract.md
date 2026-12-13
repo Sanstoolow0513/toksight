@@ -19,6 +19,8 @@
 
 新鲜输入不包含缓存读取。缓存命中率是 `cacheReadTokens / (inputTokens + cacheReadTokens)`，分母为零时返回 `null`。token、费用和模型按每条请求归属；同一会话换模型时会拆到对应模型。`reasoningTokens` 不额外计价。缺少 `sessionId` 的记录不产生会话明细。
 
+[xAI 统一用量](collectors.md#xai-统一用量-csv)的 `client` 固定为 `xai`，`sessionId`、`directory`、`title` 为空。仅这类记录在数据库和备份中带有 `billingItemHash`（64 位小写十六进制摘要）；该字段不进入报告 JSON。CSV 金额不算自报费用。
+
 ## 日期与范围
 
 记录可增加 `providerId`、派生的 `pricingProvider` / `providerEndpoint` 和作为 cacheWriteTokens 子集的

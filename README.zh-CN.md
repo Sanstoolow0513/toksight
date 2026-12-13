@@ -8,6 +8,8 @@ toksight 直接读取已有的会话记录，不修改原文件。用量数据�
 
 **支持的工具**：Claude Code、Codex CLI、Kimi Code、OpenCode 和 ZCode。从 v1.4.1 起，toksight 还支持 Gemini CLI 和 Antigravity CLI。
 
+**手动导入**：网页报告支持从 Cursor 或 Grok 导出的 xAI 统一用量 CSV。
+
 ## 快速开始
 
 需要 Node.js 22.x（22.15 起）或 23.8 及以上版本。在终端运行以下命令查看用量汇总：
@@ -33,6 +35,14 @@ npx toksight web --open
 在这份示例报告中，Claude Code 的 token 用量占 41.9%，参考费用占 65.5%。点击 Claude Code 这一行，就能查看各个模型的明细。
 
 在**日历**里拖选多天，可以查看这几天的会话明细，或把报告导出为图片。
+
+### 导入 xAI 用量
+
+打开**设置 → 全部用量数据**，点击**导入 xAI 用量 CSV**，选择 `personal-unified-usage-*.csv`。也可以从**今天**或**日历**页的顶栏打开同一导入窗口。
+
+预览默认包含所有产品，可展开**导入范围**调整。确认后，日历会选中新增记录的日期范围。所有记录统一显示为 **xAI 系列产品**，也可用 `toksight models --client xai` 查看。重复导入不会重复计数。
+
+参考费用按当前模型价格库计算，不使用 CSV 中的账单金额。`grok-bot-default` 参考 Claude Opus 5.5 的价格；Grok Build 缺少模型名时参考 `grok-build-latest`。没有匹配单价的记录仍统计 token。导入不会保留原始 CSV、账号或邮箱。
 
 ## 使用指南
 

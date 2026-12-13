@@ -13,6 +13,7 @@
 | Kimi Code | `kimi` | `~/.kimi-code` | `KIMI_CODE_HOME` |
 | OpenCode | `opencode` | `~/.local/share/opencode` | `OPENCODE_PATH` |
 | ZCode | `zcode` | `~/.zcode` | `ZCODE_HOME` |
+| xAI 系列产品 | `xai`、`x-ai` 或 `grok` | [在网页中导入 CSV](web-report.md#导入-xai-用量)，不扫描目录 | — |
 
 Gemini CLI 从基目录下的 `.gemini/tmp/` 读取记录，macOS 还会检查 `.cache/.gemini/tmp/`。OpenCode 未设置 `OPENCODE_PATH` 时优先使用 `$XDG_DATA_HOME/opencode`，未设置 `XDG_DATA_HOME` 时才使用表中的默认目录。
 
@@ -41,6 +42,23 @@ OpenCode 的消息表查询失败时报告警告，并继续采集同一数据�
 Codex 流式解压归档。归档损坏时丢弃该文件的全部用量，并在警告中给出路径。标准 rollout 文件名中的线程 UUID 决定会话归属，旧式文件名依次回退到首个有效的 `session_meta.id` 和去掉格式后缀的文件名。模型随 `turn_context` 更新。同一线程的多个分段按事件时间合并，跨文件用时间戳和两份用量快照匹配重叠事件，每个事件保留单个文件中的最大出现次数。
 
 Gemini CLI 在 macOS 同时扫描普通目录和 Seatbelt 的 `~/.cache/.gemini/tmp`。两处共享会话和消息去重。对于带 `--session-file` 导入标记的会话，按消息 ID、原始时间、模型及原始 token 分类匹配复制的历史请求，优先归属原会话。只剩副本时选最早的导入，导入时间相同则按会话 ID 排序。导入时间之后的请求计入当前会话。刷新会重新计算本机日志；旧备份的用量行缺少原始消息 ID 和导入标记，不能据此追溯重复历史。
+
+## xAI 统一用量 CSV
+
+`src/clients/xai.js` 只处理用户主动选择的 UTF-8 文件，按列名解析，支持 BOM、引号转义、字段内换行和列重排。只要求以下列：
+
+| 列 | 处理方式 |
+| --- | --- |
+| `Billing Item ID` | 以 SHA-256 摘要去重，不用作会话 ID |
+| `Event Time` | 读取带时区的 ISO 时间，保留毫秒时间戳，由报告按所选时区分组 |
+| `Product` | 接受 `cursor`、`grok-chat`、`grok-bot`、`grok-build`，仅用于选择范围和缺失模型处理，统一归入 `xai` |
+| `Charge Category` | 只计 `usage`；`Usage Type` 的 included、credits 和 on_demand 都计入 |
+| `Usage` | 解析单元格中的 JSON，接受非负整数和十进制整数字符串 |
+| `Model` | 保留模型名。Grok Build 空值采用 `grok-build-latest` 作为参考模型，其他空值记为 `unknown` |
+
+`Prompt text tokens` 为新鲜输入，`Cached prompt text tokens` 为缓存读取，`Cache write text tokens` 为缓存写入，`Completion text tokens` 为输出。同样支持小写连字符形式，例如 `cached-prompt-text-tokens`。缺失类别为 0，不从新鲜输入再扣缓存读取。仅含 `Usage guidelines violation` 或四类均为 0 的行不计请求。
+
+文件头、UTF-8 编码或 CSV 引号结构错误时拒绝整个文件；行内 JSON、时间、用量数值或账单标识无效时跳过该行并计数。不保存邮箱、账号或原始 CSV。导出没有会话标识，不生成会话。费用按[参考单价规则](storage-pricing.md#价格匹配规则)计算。
 
 ## 容错与过滤
 

@@ -30,6 +30,11 @@ function price(value) {
 function record(row) {
   const entry = JSON.parse(row.data_json);
   const allowedFields = [...fields, 'providerId', 'pricingProvider', 'providerEndpoint', 'cacheWrite1hTokens'];
+  if (entry?.client === 'xai') {
+    allowedFields.push('billingItemHash');
+    check(typeof entry.billingItemHash === 'string' && /^[a-f0-9]{64}$/.test(entry.billingItemHash), 'invalid xAI billing identity');
+    check(row.reported_cost === 0, 'xAI usage must use catalog pricing');
+  }
   for (const key of ['providerId', 'pricingProvider', 'providerEndpoint']) if (Object.hasOwn(entry, key)) check(nullableText(entry[key]), 'invalid provider');
   if (Object.hasOwn(entry, 'cacheWrite1hTokens')) check(Number.isSafeInteger(entry.cacheWrite1hTokens) && entry.cacheWrite1hTokens >= 0 && entry.cacheWrite1hTokens <= entry.cacheWriteTokens, 'invalid cache duration token count');
   check(object(entry) && fields.every((field) => Object.hasOwn(entry, field)) &&

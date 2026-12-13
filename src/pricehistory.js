@@ -66,7 +66,9 @@ export function createHistoricalPriceLookup(history, catalog) {
   const lookups = new Map();
   const current = createPriceLookup(catalog);
   return (model, client, entry = null) => {
-    if (!Number.isFinite(entry?.timestamp)) return current(model, client, entry);
+    // Unified usage estimates intentionally follow the current catalog, not
+    // the contracted amount or the price observed on the billing date.
+    if (client === 'xai' || !Number.isFinite(entry?.timestamp)) return current(model, client, entry);
     let lo = 0, hi = boundaries.length;
     while (lo < hi) { const mid = (lo + hi) >>> 1; if (boundaries[mid] <= entry.timestamp) lo = mid + 1; else hi = mid; }
     if (!lookups.has(lo)) {

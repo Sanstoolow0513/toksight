@@ -86,7 +86,7 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 （“墨”指 `rgb(24 24 26)`，底面类为 `rgb(24 24 22)`；“白”指 `rgb(236 236 240)`。）
 
 - `--ink-2`、`--ink-3` 在两种主题下，对面板和底面的对比度都 ≥ 4.5:1。正文层级靠 `--ink` / `--ink-2` / `--ink-3` 区分，不再用透明度减淡（少数小字例外：日格费用 `.85`、选中 chip 计数 `.7`）。
-- **Agent 色**（`--agent-*`，浅 / 深）：Claude `#b0603f` / `#e0906d`、Codex `#2f7f6a` / `#6cc5a8`、Kimi `#3f6db3` / `#86aef0`、ZCode `#8c5aa8` / `#c49ae0`、OpenCode `#77767a` / `#a9a8ae`、Gemini CLI `#007c98` / `#64c9e0`、Antigravity CLI `#996d16` / `#e4b965`、其他 `#8a898e` / `#9c9ba1`。组件通过 `agentStyle(id)` 设置 `--agent`，同一个 Agent 在所有页面、卡片和导出图里颜色一致。
+- **Agent 色**（`--agent-*`，浅 / 深）：Claude `#b0603f` / `#e0906d`、Codex `#2f7f6a` / `#6cc5a8`、Kimi `#3f6db3` / `#86aef0`、ZCode `#8c5aa8` / `#c49ae0`、OpenCode `#77767a` / `#a9a8ae`、Gemini CLI `#007c98` / `#64c9e0`、Antigravity CLI `#996d16` / `#e4b965`、xAI 系列产品复用 `--ink`、其他 `#8a898e` / `#9c9ba1`。组件通过 `agentStyle(id)` 设置 `--agent`，同一个 Agent 在所有页面、卡片和导出图里颜色一致。
 - **Token 构成四色**：输入 `--c-input`（= `--signal`）、缓存读 `--c-cache-read`（`#2b2b2e` / `#e2e2e6`）、缓存写 `--c-cache-write`（`#8c8c90` / `#8e8e94`）、输出 `--c-output`（`#c8c8cb` / `#4a4a50`）。深色主题反转明度。对应类名为 `.part-0…3`。
 - 不新增颜色。日历、价格、外壳全部复用上表令牌。
 
@@ -155,7 +155,7 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 
 | 页面 | 页面操作（lucide） | 文案 key |
 | --- | --- | --- |
-| 今天 / 日历 | `ImageDown` 导出图片、`RefreshCw` 刷新数据库（刷新中图标加 `.spin`） | `exportImage` / `exporting`、`refresh` / `refreshing` |
+| 今天 / 日历 | `FileUp` 导入 xAI 用量、`ImageDown` 导出图片、`RefreshCw` 刷新数据库（刷新中图标加 `.spin`） | `importXai`、`exportImage` / `exporting`、`refresh` / `refreshing` |
 | 价格 | `RotateCcw` 重置价格库、`RefreshCw` 更新单价（离线时禁用，提示为 `setupOffline`） | `priceReset`、`updatePrices` / `updatingPrices` |
 | 设置 | `RefreshCw` | `refresh` |
 
@@ -164,6 +164,7 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 - 界面语言：`Languages` 图标，只有图标没有文字。点击在中文和英文之间切换。提示为“界面语言 · 中文 / English”。
 - GitHub：`IconLink` + `ExternalLink` 图标，新窗口打开。
 - 所有按钮都是同一种 md IconButton（34×34，见 §8.1），页面操作不区分主次。
+- **导入 xAI 用量**：`XaiImport` 原生对话框显示文件名、大小和可更换的文件选择器。预览默认合计所有产品，以三个 `Stat` 显示新增记录、Tokens 和参考费用，附统计时区、日期范围、跳过原因与未定价提示；展开导入范围后可勾选来源。确认前不写入，无新增时禁用确认。成功后选中日历中的新增日期范围，报告统一显示为“xAI 系列产品”，没有会话明细时隐藏会话切换按钮。对话框不进入图片导出。
 
 ### 3.2 侧栏 `Sidebar`
 
@@ -264,6 +265,8 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 
 ### 5.5 日格状态
 
+日格、周单元和月合计中，有用量但全部未定价时金额显示“—”，提示中写明未定价；部分未定价时在金额后加 `*`。
+
 | 状态 | 样式 |
 | --- | --- |
 | 热度 | `.lv-0…4` → `--heat-0…4` |
@@ -319,7 +322,7 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 - 24 根柱，容器高 `--hourly-h` 52px，`gap 3px`，底边 `--line-strong`，柱顶圆角 `--r-xs`。普通柱 `--chart-ink`，峰值柱 `--signal`，低于峰值 1% 的柱固定 2px 高、颜色 `--empty`。坐标轴 `00 06 12 18 24`。
 
 **C. 用量拆分** `.dcard.split`（占满剩余高度 `flex: 1 1 0`，内容区 `.dcard-body` 内部滚动；它是 `tabIndex=0` 的 `role="region"`，可用 Tab 聚焦后用方向键 / PageUp / PageDown 滚动）
-- 头部：`ChartPie` +“用量拆分”。右侧文字按钮“查看当日会话 ↗” / “查看所选日期会话 ↗”，点击后卡片原地切换为会话列表（最多 50 条），再点“返回用量拆分”回来。
+- 头部：`ChartPie` +“用量拆分”。有会话时右侧提供文字按钮“查看当日会话 ↗” / “查看所选日期会话 ↗”，点击后卡片原地切换为会话列表（最多 50 条），再点“返回用量拆分”回来。
 - 两段：“按 Agent”和“按模型”，段间距 `--sp-3`。每段有段标题（左侧名称，右侧“N 个”）和列头。
 - 列头与行使用同一 grid：`minmax(0, 1fr) 64px 82px 52px`（名称 / Tokens / 参考费用 / 占比），列头为 `--fs-xs --ink-3`，右对齐，底边 `--line`。
 - 每行 `.srow`（`padding 8px 0 7px`，`gap 5px`，底边 `--line`）分三层：
@@ -401,10 +404,10 @@ toksight 是每天打开查看的本地数据工具。界面首先要保证信�
 
 ## 7. 设置
 
-- `.settings-content`：竖向 `gap --gutter`，最大宽 1000px。三个面板（`Panel level={2}`，18px 图标）：
+- `.settings-content`：竖向 `gap --gutter`，最大宽 1000px。四个面板（`Panel level={2}`，18px 图标）：
   1. **外观**：配色（浅色 / 深色 / 跟随系统，带图标的 `Segmented`）、界面语言（简体中文 / English）。
   2. **统计时区**：`select`（自动 = 系统时区，或任选 IANA 时区），下方显示当前时间预览（`--surface-2` 小块）和说明。
-  3. **数据库**：导出 SQLite 备份、导入合并（文件选择 → 导入对话框：说明范围、显示文件名与大小，可以取消，出错后可以重试）。
+  3. **全部用量数据**：首行显示“xAI 系列产品”和 Cursor / Grok 文件说明，右侧用带 `FileUp` 图标的文字按钮“导入 xAI 用量 CSV”打开与顶栏相同的预览对话框。下方为独立的 SQLite 备份导出、导入合并（文件选择 → 导入对话框：说明范围、显示文件名与大小，可以取消，出错后可以重试）。
   4. **GitHub 备份**（`CloudUpload`）：`.settings-body` 内一行两个 `Field`（私有仓库、密码型访问令牌，`flex 1 1 240px`，窄屏换行）加 secondary 保存按钮，下方 `muted-note` 说明令牌范围与存放位置，已保存令牌时附文字按钮“清除已保存的令牌”；环境变量提供令牌时输入框禁用并注明变量名。字段下方一行 GitHub CLI 状态（`.backup-gh`：`field-label` 标签 + 状态文字“未安装 gh / gh 未登录 · 运行 gh auth login 后重新检测 / 已登录为 {user}”，已登录时前置徽标：提供令牌时为 `signal`“正在使用”，否则 neutral“可用”，末尾文字按钮“重新检测”）；gh 提供令牌时输入框禁用、占位为“令牌来自 GitHub CLI（gh）”，说明行改为 gh 令牌权限较宽的提示。之后两行 `settings-row`：“上次备份”（右侧时间 · 大小，`--fs-sm --ink-2`；说明行为等宽的 `owner/repo · toksight/usage.sqlite`）和“备份与恢复”（`CloudUpload` 上传、`CloudDownload` 恢复两个 secondary 按钮；未配置、仓库输入未保存、离线启动或其他操作进行中时禁用，进行中显示旋转图标与“正在上传… / 正在恢复…”）。失败时在面板底部显示 `.notice`（标题“操作未完成”+ 本地化原因）。恢复先打开确认 `dialog`（同导入对话框：仓库与远端路径、合并说明、本机安全副本路径、取消 / “下载并合并”），恢复中的错误显示在对话框内，可重试。成功结果用 toast。
 - 设置行 `.settings-row`：左侧标题 `--fs-sm --fw-medium` + 说明 `--fs-xs --ink-3`，右侧控件，行之间用 `--line` 分隔。
 - 顶栏只有刷新按钮。

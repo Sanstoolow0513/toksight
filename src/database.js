@@ -9,6 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { computeCost, configDir } from './pricing.js';
 import { createPriceLookup, decodePriceRecord, encodePriceMetadata, priceModelKey, storedPriceFor } from './pricecatalog.js';
 import { mergeUsageRows } from './usageimports.js';
+import { parseXaiCsv } from './clients/xai.js';
+import { prepareXaiImport } from './xaiimport.js';
 import { exportDatabaseBytes, readDatabaseBackup } from './dbtransfer.js';
 import { PRICE_SOURCES, priceEnabled } from './priceselection.js';
 import { installLocalPriceDatabase } from './localpricedb.js';
@@ -97,6 +99,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
   const getMeta = db.prepare('SELECT * FROM snapshot_meta WHERE id = 1');
   const getEntries = db.prepare('SELECT data_json, reported_cost FROM entries ORDER BY seq');
   const getUsageImports = db.prepare('SELECT * FROM usage_imports ORDER BY rowid');
+  const hasUsageImport = db.prepare('SELECT 1 FROM usage_imports WHERE fingerprint = ?');
   const putUsageImport = db.prepare(`INSERT INTO usage_imports (fingerprint, data_json, reported_cost, price_json)
     VALUES (?, ?, ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET
     data_json = excluded.data_json, reported_cost = excluded.reported_cost, price_json = excluded.price_json`);
@@ -263,7 +266,9 @@ export function createUsageDatabase({ file, env, home } = {}) {
   }
 
   function replace(raw, refreshedAt = new Date().toISOString()) {
-    const scanned = raw.entries.filter((entry) => entry.client !== 'cursor');
+    // xAI is import-only. Keep its rows in usage_imports, not a second,
+    // repriced copy of every billing event in the file-scan snapshot.
+    const scanned = raw.entries.filter((entry) => entry.client !== 'cursor' && entry.client !== 'xai');
     const sources = Object.fromEntries(Object.entries(raw.pricing.sources).filter(([source]) => PRICE_SOURCES.includes(source) || source === 'user'));
     const prices = new Map();
     for (const entry of scanned) {
@@ -293,6 +298,32 @@ export function createUsageDatabase({ file, env, home } = {}) {
     }
     cached = null;
     return read();
+  }
+
+  function importXai(bytes, { preview = false, selected } = {}) {
+    const file = parseXaiCsv(bytes);
+    const priceFor = read()?.pricing.priceFor;
+    db.exec(preview ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    try {
+      const { pending, summary } = prepareXaiImport(file, {
+        selected, priceFor, hasImport: (key) => hasUsageImport.get(key),
+      });
+      if (!preview && pending.size) {
+        for (const [key, entry] of pending) putUsageImport.run(key, JSON.stringify(entry), 0, 'null');
+        const importedAt = new Date().toISOString();
+        if (getMeta.get()) {
+          db.prepare('UPDATE snapshot_meta SET refreshed_at = ? WHERE id = 1').run(importedAt);
+        } else {
+          putMeta.run(SCHEMA_VERSION, importedAt, 0, '[]', '{}', path.dirname(filename), '[]');
+        }
+      }
+      db.exec('COMMIT');
+      if (!preview && pending.size) cached = null;
+      return { ...summary, preview, imported: preview ? 0 : pending.size };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   function importDatabase(bytes, importedAt = new Date().toISOString()) {
@@ -416,6 +447,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
       return exportDatabaseBytes(db);
     },
     importDatabase,
+    importXai,
     updatePriceCatalog({ records, sourceDetails, sources }, updatedAt = new Date().toISOString()) {
       db.exec('BEGIN IMMEDIATE');
       try {

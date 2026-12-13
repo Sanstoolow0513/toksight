@@ -8,7 +8,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { CalendarDays, ZoomIn, ZoomOut } from 'lucide-react';
 import { IconButton, TipRow, TipTitle, Tooltip, cx, useTip } from '@/components/ui';
 import { daysInMonth, isoWeek, monthsBetween, rangeKeys, shiftDay, weekKeys, weekLabelParts } from '@/lib/period';
-import { cacheHitRate, heatLevel, heatMax, sumDays } from '@/lib/report';
+import { cacheHitRate, heatLevel, heatMax, pricing, sumDays } from '@/lib/report';
 import { fmtCost, fmtCostShort, fmtInt, fmtPct, fmtTokens, fmtTokensShort } from '@/lib/format';
 import { WEEKDAYS, dayLabel, periodLabel, weekdayLabel } from '@/lib/i18n';
 import { CALENDAR_ZOOMS } from '@/lib/prefs';
@@ -19,6 +19,13 @@ const EASING = 'cubic-bezier(.2, .7, .1, 1)';
 const EDGE = 48;
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const monthTitle = (locale, year, month) => locale === 'en' ? periodLabel(locale, { mode: 'month', year, month }) : `${year}年${month}月`;
+
+function calendarCost(row, tx, compact = false) {
+  const coverage = pricing(row);
+  if (coverage === 'none') return compact ? '—' : tx('rowUnpriced');
+  const amount = compact ? fmtCostShort(row.costUsd) : fmtCost(row.costUsd);
+  return coverage === 'partial' ? amount + '*' : amount;
+}
 
 function weekText(tx, key, blockYear) {
   const { week, prefix } = weekLabelParts(key, blockYear);
@@ -44,7 +51,7 @@ const MonthBlock = memo(function MonthBlock({ year, month, days, max, today, sta
   const total = sumDays(days, monthKeys);
   const title = monthTitle(locale, year, month);
   return <div className="mblock" data-month={`${year}-${pad(month)}`}>
-    <div className="mhead"><b>{title}</b><span>{total.totalTokens > 0 ? `${fmtTokensShort(total.totalTokens)} · ${fmtCostShort(total.costUsd)}` : tx('calMonthEmpty')}</span></div>
+    <div className="mhead"><b>{title}</b><span>{total.totalTokens > 0 ? `${fmtTokensShort(total.totalTokens)} · ${calendarCost(total, tx, true)}` : tx('calMonthEmpty')}</span></div>
     <div className="cgrid" role="grid" aria-label={tx('calGridAria', { month: title })}>
       {weeks.map((week) => {
         const anyKey = week.find(Boolean);
@@ -67,18 +74,18 @@ const MonthBlock = memo(function MonthBlock({ year, month, days, max, today, sta
               <button type="button" data-day={key} data-tip={`d:${key}`} tabIndex={key === focusKey ? 0 : -1}
                 className={cx('day', `lv-${isFuture ? 0 : heatLevel(tokens, max)}`, isFuture && 'is-future', key === today && 'is-today', on && (multi ? 'is-msel' : 'is-sel'))}
                 aria-disabled={disabled || undefined} aria-selected={on} aria-current={key === today ? 'date' : undefined}
-                aria-label={`${dayLabel(locale, key, true)} ${weekdayLabel(locale, key)} · ${isFuture ? tx('tipFuture') : tokens > 0 ? `${fmtTokens(tokens)} tokens · ${fmtCost(row.costUsd)}` : tx('tipIdle')}`}>
+                aria-label={`${dayLabel(locale, key, true)} ${weekdayLabel(locale, key)} · ${isFuture ? tx('tipFuture') : tokens > 0 ? `${fmtTokens(tokens)} tokens · ${calendarCost(row, tx)}` : tx('tipIdle')}`}>
                 <span className="d">{Number(key.slice(8))}</span>
-                {!isFuture ? tokens > 0 ? <><span className="t">{fmtTokensShort(tokens)}</span><span className="c">{fmtCostShort(row.costUsd)}</span></> : <span className="c">—</span> : null}
+                {!isFuture ? tokens > 0 ? <><span className="t">{fmtTokensShort(tokens)}</span><span className="c">{calendarCost(row, tx, true)}</span></> : <span className="c">—</span> : null}
               </button>
             </div>;
           })}
           <div role="gridcell" className="cell">
             <button type="button" data-week={monday} data-tip={`w:${monday}`} tabIndex={`w:${monday}:${year}-${pad(month)}` === focusKey ? 0 : -1}
               className={cx('wk', future && 'is-future', weekSelected === monday && 'is-wsel')} aria-disabled={future || undefined}
-              aria-label={tx('calWeekAria', { year: isoYear, n: isoNumber, tokens: fmtTokens(sums.totalTokens), cost: fmtCost(sums.costUsd) })}>
+              aria-label={tx('calWeekAria', { year: isoYear, n: isoNumber, tokens: fmtTokens(sums.totalTokens), cost: calendarCost(sums, tx) })}>
               <span className="d">{label}</span>
-              {future ? null : value ? <><span className="t">{value}</span><span className="c">{fmtCostShort(sums.costUsd)}</span></> : <span className="c">—</span>}
+              {future ? null : value ? <><span className="t">{value}</span><span className="c">{calendarCost(sums, tx, true)}</span></> : <span className="c">—</span>}
             </button>
           </div>
         </div>;
@@ -94,7 +101,7 @@ function DayTip({ date, row, today, locale, tx }) {
       : !row?.requests ? <div className="tip-muted">{tx('tipIdle')}</div>
         : <>
           <TipRow label={tx('tipTokens')}>{fmtTokens(row.totalTokens)}</TipRow>
-          <TipRow label={tx('tipCost')}>{fmtCost(row.costUsd)}</TipRow>
+          <TipRow label={tx('tipCost')}>{calendarCost(row, tx)}</TipRow>
           <TipRow label={tx('tipRequests')}>{fmtInt(row.requests)} / {fmtInt(row.sessions)}</TipRow>
           <TipRow label={tx('tipCache')}>{fmtPct(cacheHitRate(row))}</TipRow>
         </>}
@@ -110,7 +117,7 @@ function WeekTip({ monday, days, today, locale, tx }) {
       : !sums.requests ? <div className="tip-muted">{tx('tipIdle')}</div>
         : <>
           <TipRow label={tx('tipTokens')}>{fmtTokens(sums.totalTokens)}</TipRow>
-          <TipRow label={tx('tipCost')}>{fmtCost(sums.costUsd)}</TipRow>
+          <TipRow label={tx('tipCost')}>{calendarCost(sums, tx)}</TipRow>
         </>}
   </>;
 }

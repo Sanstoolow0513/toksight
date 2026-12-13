@@ -13,6 +13,7 @@ import { agentRows, cacheHitRate, costPerMillion, hourlyBars, mergedModelRows, p
 import { isoWeek, shiftDay, weekKeys } from '@/lib/period';
 import { fmtCost, fmtInt, fmtPct, fmtTokens, fmtTokensShort } from '@/lib/format';
 import { dayLabel, weekdayLabel } from '@/lib/i18n';
+import { xaiRateLabel } from '@/lib/xaiImport';
 
 const icon = { size: 15, strokeWidth: 2, 'aria-hidden': true };
 const hourText = (hour) => `${String(hour).padStart(2, '0')}:00`;
@@ -59,7 +60,7 @@ function Stats({ data, selected, days, tx }) {
     sub = tx('calDaySub', { output: fmtTokens(totals.outputTokens), rate: rate == null ? '—' : fmtCost(rate), n: fmtInt(totals.sessions) });
   } else {
     const active = sumDays(days, selected).activeDays || 1;
-    sub = tx('calRangeSub', { tokens: fmtTokens(totals.totalTokens / active), cost: fmtCost((totals.costUsd || 0) / active), n: fmtInt(totals.sessions) });
+    sub = tx('calRangeSub', { tokens: fmtTokens(totals.totalTokens / active), cost: unpriced ? '—' : fmtCost(totals.costUsd / active), n: fmtInt(totals.sessions) });
   }
   return <>
     <dl className="dstats">{items.map(([label, value]) => <div key={label}><dd>{value}</dd><dt>{label}</dt></div>)}</dl>
@@ -102,6 +103,8 @@ function Split({ data, agentLabel, tx }) {
   const total = data.totals?.totalTokens || 0;
   const agents = useMemo(() => agentRows(data.clients), [data.clients]);
   const models = useMemo(() => mergedModelRows(data.models), [data.models]);
+  const references = new Map((data.pricing?.modelRates ?? []).filter((rate) => rate.client === 'xai')
+    .map((rate) => [rate.displayModel, xaiRateLabel(rate, tx)]));
   const share = (row) => total > 0 ? row.totalTokens / total : 0;
   const head = <div className="shead" aria-hidden="true"><span /><span>Tokens</span><span>{tx('splitCost')}</span><span>{tx('splitShare')}</span></div>;
   return <>
@@ -116,9 +119,11 @@ function Split({ data, agentLabel, tx }) {
       {head}
       <ul className="slist">{models.map((row) => {
         const rate = pricing(row) === 'none' ? null : costPerMillion(row);
+        const reference = row.clients.length === 1 && references.get(row.model);
+        const stats = tx('splitModelSub', { pct: fmtPct(row.cacheHitRate), output: fmtTokens(row.outputTokens), rate: rate == null ? '—' : fmtCost(rate) });
         return <SplitRow key={row.model} name={row.model} nameClass="is-mono" row={row} share={share(row)} tx={tx}
           title={`${row.model}\n${tx('splitModelAgents', { agents: row.clients.map(agentLabel).join(', ') })}`}
-          sub={tx('splitModelSub', { pct: fmtPct(row.cacheHitRate), output: fmtTokens(row.outputTokens), rate: rate == null ? '—' : fmtCost(rate) })} />;
+          sub={reference ? reference + ' · ' + stats : stats} />;
       })}</ul>
     </div>
   </>;
@@ -130,6 +135,7 @@ export default function CalendarDetail({ report, selected, days, today, start, t
   const stale = Boolean(data) && (report.loading || report.key !== selected.join(','));
   const empty = data && !data.totals?.requests;
   const sessions = useMemo(() => data ? sessionRows(data.topSessions, 50) : [], [data]);
+  const showSessions = sessionsOpen && sessions.length > 0;
   const single = selected.length === 1;
   return <section className={cx('dcol', stale && 'is-loading')} aria-busy={stale || !data}>
     <div className="dhead plate">
@@ -142,15 +148,15 @@ export default function CalendarDetail({ report, selected, days, today, start, t
             : <Stats data={data} selected={selected} days={days} tx={tx} />}
     </div>
     {data && !empty && single ? <Hourly data={data} tx={tx} /> : null}
-    {data && !empty ? <section className="dcard split plate" aria-label={tx(sessionsOpen ? 'secSessions' : 'splitTitle')}>
+    {data && !empty ? <section className="dcard split plate" aria-label={tx(showSessions ? 'secSessions' : 'splitTitle')}>
       <header className="dcard-head">
-        <ChartPie {...icon} /><h3>{tx(sessionsOpen ? 'secSessions' : 'splitTitle')}</h3>
-        <Button variant="text" size="sm" className="dcard-aside no-export" aria-pressed={sessionsOpen} onClick={() => setSessionsOpen(!sessionsOpen)}>
-          {tx(sessionsOpen ? 'viewSplit' : single ? 'viewDaySessions' : 'viewRangeSessions')}{sessionsOpen ? null : <ArrowUpRight {...icon} />}
-        </Button>
+        <ChartPie {...icon} /><h3>{tx(showSessions ? 'secSessions' : 'splitTitle')}</h3>
+        {sessions.length ? <Button variant="text" size="sm" className="dcard-aside no-export" aria-pressed={showSessions} onClick={() => setSessionsOpen(!showSessions)}>
+          {tx(showSessions ? 'viewSplit' : single ? 'viewDaySessions' : 'viewRangeSessions')}{showSessions ? null : <ArrowUpRight {...icon} />}
+        </Button> : null}
       </header>
-      <div className="dcard-body" tabIndex={0} role="region" aria-label={tx(sessionsOpen ? 'sessionsRegion' : 'splitRegion')}>
-        {sessionsOpen ? <ol className="session-list">{sessions.map((row, index) => <SessionRow key={row.client + '/' + row.sessionId} row={row} index={index} agentLabel={agentLabel} locale={locale} tx={tx} timezone={data.timezone} />)}</ol>
+      <div className="dcard-body" tabIndex={0} role="region" aria-label={tx(showSessions ? 'sessionsRegion' : 'splitRegion')}>
+        {showSessions ? <ol className="session-list">{sessions.map((row, index) => <SessionRow key={row.client + '/' + row.sessionId} row={row} index={index} agentLabel={agentLabel} locale={locale} tx={tx} timezone={data.timezone} />)}</ol>
           : <Split data={data} agentLabel={agentLabel} tx={tx} />}
       </div>
     </section> : null}

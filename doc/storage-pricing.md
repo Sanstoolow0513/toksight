@@ -40,6 +40,8 @@ CLI export-db / import-db 对应 Web GET /api/export/db / POST /api/import/db。
 occurrence 序号保留相同请求的多次出现，防止重叠备份双算。已有自报费用优先，导入自报金额可填补估价。
 备份价格补齐目的库缺失项，离线也可使用；目的库的偏好不被覆盖。
 
+[xAI 统一用量](collectors.md#xai-统一用量-csv)有独立账单标识，使用 `xai:<billingItemHash>` 作为身份，不加出现序号。同一个标识只保留首次导入的用量；不同标识即使模型、时间和 token 完全相同也分别计数。确认导入时在同一写事务内重新查重并写入 `usage_imports`，备份恢复时校验摘要与身份。旧版 Cursor 导入表和旧客户端仍不参与报告。
+
 价格按原始目录名称（忽略大小写和首尾空白）区分，不按去日期的 modelId 合并，避免不同快照版本丢价。
 上下文档位保存在目录和逐模型回退中，CLI、Web、重开数据库及离线导入共用逐请求选档。
 当前读取和备份合并只接受受支持客户端、用户覆盖及符合第一方规则的 LiteLLM 价格。
@@ -55,6 +57,7 @@ occurrence 序号保留相同请求的多次出现，防止重叠备份双算。
 - src/pricecatalog.js 将原始计价键与展示 modelId 分离。同来源先精确原名，再尝试提供商前缀/唯一后缀和日期别名；不剥离 ft: 等计费前缀。同模型、同提供商的日期别名仅在完整费率一致时合并。
 - Kimi Code 的 kimi-code/k3、kimi-code/k3-256k 使用 moonshot/kimi-k3 参考别名，保留原始用量 ID。精确端点和用户覆盖优先，不使用第三方 K3 报价；滚动端点不推断历史底层模型。
 - Antigravity CLI 的 Gemini 模型在同一来源内先查完整 ID，再尝试去除末尾的 `-low`、`-medium`、`-high` 或 `-xhigh`。基础模型使用用户覆盖或 Google 第一方价，用量记录保留完整 ID。
+- xAI 统一用量按当前价格库估算，不采用 `Pricing Contracted`（包括非零金额），也不按账单日期锁定历史价。仅对 `xai` 客户端，`grok-bot-default` 参考 Anthropic 的 `claude-opus-5-5` 单价；Grok Build 缺少模型时参考 xAI 的 `grok-build-latest`。Grok、Gemini 和 Claude 的完整模型名无匹配时，再去掉上述推理强度后缀匹配对应厂商的基础模型。用户覆盖优先，长上下文仍逐请求选档。没有单价时保留 token 并标记未定价。
 - 四类 USD/token 费率为 input、output、cacheRead、cacheWrite。缓存价缺失退回输入价，costCoverage 披露受影响请求。缓存读取不计入新鲜输入，缓存写入不进入命中率分母。
 - src/contextpricing.js 解析标准 `*_above_N_tokens` / `*_above_Nk_tokens` 字段及 `tiered_pricing` 连续范围表，以单次 input + cacheRead + cacheWrite 选择最高阈值；输出和会话累计量不参与。xAI 阈值包含边界。档位缺少输出/缓存价沿用已公布基础价；基础缓存价也缺失时使用档位输入价。不推断缓存时长、Priority、Flex、Batch 条件。
 - model_prices.metadata_json 保存 contextTiers 与 maxInputTokens / maxTokens 等可选元数据，encodePriceMetadata / decodePriceRecord 统一编码和校验。上下文上限只作展示，priceSignature 不包含它们，因此只改上限不会产生价格历史修订。备份验证非负费率、阈值和回退标志；旧库无元数据时使用基础价。

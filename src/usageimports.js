@@ -12,6 +12,9 @@ export function usageRows(rows) {
   const counts = new Map();
   return rows.map((row) => {
     const entry = row.entry ?? JSON.parse(row.data_json);
+    // The unified export identifies each charge even across overlapping
+    // windows, reordered files, and requests with identical token counts.
+    if (entry.client === 'xai') return { ...row, entry, fingerprint: xaiFingerprint(entry) };
     const identity = createHash('sha256').update(JSON.stringify([
       entry.client, entry.sessionId, entry.timestamp, entry.model,
       entry.inputTokens, entry.outputTokens, entry.reasoningTokens,
@@ -21,6 +24,10 @@ export function usageRows(rows) {
     counts.set(identity, occurrence + 1);
     return { ...row, entry, fingerprint: `${identity}:${occurrence}` };
   });
+}
+
+export function xaiFingerprint(entry) {
+  return 'xai:' + entry.billingItemHash;
 }
 
 export function mergeUsageRows(local, imported) {

@@ -6,6 +6,7 @@ import { TOKEN_PARTS, agentRows, modelsByAgent } from '@/lib/report';
 import { fmtCost, fmtInt, fmtPct, fmtTokens } from '@/lib/format';
 import { useTableColumns } from '@/lib/useTableColumns';
 import { priceSourceLabel } from '@/lib/prices';
+import { xaiRateLabel } from '@/lib/xaiImport';
 
 const ROW_TIP_IGNORE = '.row-info-btn,.row-details-content';
 const RATE_PARTS = ['input', 'cacheRead', 'cacheWrite', 'output'];
@@ -57,6 +58,7 @@ function Cells({ row, tx }) {
 function RowTip({ tip, tx }) {
   const { name, row, rate, mono } = tip;
   const ids = row.modelIds ?? [];
+  const reference = xaiRateLabel(rate, tx);
   return (
     <>
       <TipTitle mono={mono}>{name}</TipTitle>
@@ -71,6 +73,7 @@ function RowTip({ tip, tx }) {
       <TipRow label={tx('tipCache')}>{fmtPct(row.cacheHitRate)}</TipRow>
       <TipRow label={tx('tipRequests')}>{fmtInt(row.requests)} / {row.sessions ? fmtInt(row.sessions) : '—'}</TipRow>
       {rate ? <div className="tip-note">{tx('tipRates', { source: priceSourceLabel(rate.source, tx) })}</div> : null}
+      {reference ? <div className="tip-note">{reference}</div> : null}
       {ids.length && (ids.length > 1 || ids[0] !== row.model) ? <div className="tip-note is-mono">{ids.join(', ')}</div> : null}
     </>
   );

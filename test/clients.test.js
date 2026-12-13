@@ -10,6 +10,7 @@ import * as gemini from '../src/clients/gemini.js';
 import * as antigravity from '../src/clients/antigravity.js';
 import * as codex from '../src/clients/codex.js';
 import * as opencode from '../src/clients/opencode.js';
+import * as xai from '../src/clients/xai.js';
 import * as kimi from '../src/clients/kimi.js';
 import * as zcode from '../src/clients/zcode.js';
 import { createUsageDatabase } from '../src/database.js';
@@ -17,6 +18,25 @@ import { collectAll } from '../src/collect.js';
 import { parseArgs } from '../src/args.js';
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+
+test('xAI unified usage is an import-only client with two token vocabularies and no account fields', async () => {
+  const ctx = { env: {}, home: path.join(fixtures, 'xai') };
+  assert.deepEqual(xai.sourceRoots(ctx), []);
+  assert.deepEqual(await xai.collect(ctx), { entries: [], warnings: [] });
+  assert.deepEqual(parseArgs(['--client', 'xAI,x-ai,grok']).clients, ['xai']);
+  const { rows, skipped } = xai.parseXaiCsv(await readFile(path.join(ctx.home, 'unified-usage.csv')));
+  assert.deepEqual(skipped, { empty: 2, invalid: 0, unsupported: 0 });
+  assert.equal(rows.length, 8);
+  const entries = rows.map((row) => row.entry);
+  assert.ok(entries.every((e) => e.client === 'xai' && e.costUsd === null && e.sessionId === null));
+  assert.match(entries[0].billingItemHash, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(entries), /example-user|demo@|sample-a|0\.0306006/);
+  assert.equal(entries[0].timestamp, Date.parse('2026-08-29T01:00:00.123Z'));
+  assert.equal(entries[3].model, 'grok-build-latest');
+  assert.equal(entries[2].model, 'grok-bot-default');
+  assert.deepEqual(entries.slice(0, 4).map((e) => [e.inputTokens, e.cacheReadTokens, e.cacheWriteTokens, e.outputTokens]),
+    [[10, 40, 0, 2], [3, 8, 4, 1], [5, 60, 2, 6], [7, 0, 0, 9]]);
+});
 
 test('Gemini CLI merges repeated messages, scopes IDs to sessions, and splits token categories', async () => {
   const { entries, warnings } = await gemini.collect({ env: {}, home: path.join(fixtures, 'gemini') });

@@ -11,6 +11,7 @@ import { PRICE_SOURCES, validPriceSources } from './priceselection.js';
 import { resetPriceDatabase } from './pricereset.js';
 import { buildPayload, dailyRows, reportVersion } from './payload.js';
 import { createGitHubBackup } from './ghsync.js';
+import { xaiImportOptions } from './xaiimport.js';
 
 const calendarOptions = new Set(['timezone']);
 
@@ -229,6 +230,13 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
     // all later scans through its own durable table.
     if (inflightRefresh) await inflightRefresh;
     return database.importDatabase(bytes);
+  };
+  getData.importXai = async (bytes, params = new URLSearchParams()) => {
+    const options = xaiImportOptions(params);
+    if (inflightRefresh) await inflightRefresh;
+    if (inflightPrices) await inflightPrices;
+    assertOpen();
+    return database.importXai(bytes, options);
   };
   // GitHub backup: status and settings are local; upload and restore are
   // explicit user actions. Restore waits for a running scan like an import.

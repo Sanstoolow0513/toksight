@@ -4,9 +4,10 @@ import * as gemini from './gemini.js';
 import * as codex from './codex.js';
 import * as kimi from './kimi.js';
 import * as opencode from './opencode.js';
+import * as xai from './xai.js';
 import * as zcode from './zcode.js';
 
-export const clients = { zcode, claude, codex, opencode, kimi, gemini, antigravity };
+export const clients = { zcode, claude, codex, opencode, kimi, gemini, antigravity, xai };
 
 export const clientAliases = {
   gemini: 'gemini',
@@ -22,6 +23,9 @@ export const clientAliases = {
   opencode: 'opencode',
   kimi: 'kimi',
   'kimi-code': 'kimi',
+  xai: 'xai',
+  'x-ai': 'xai',
+  grok: 'xai',
   zcode: 'zcode',
 };
 

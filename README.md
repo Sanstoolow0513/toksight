@@ -8,6 +8,8 @@ toksight reads your existing session history without modifying it. You don’t n
 
 **Supported agents:** Claude Code, Codex CLI, Kimi Code, OpenCode, and ZCode. Starting with v1.4.1, toksight also supports Gemini CLI and Antigravity CLI.
 
+**Manual import:** The dashboard accepts xAI unified usage CSVs exported from Cursor or Grok.
+
 ## Quick start
 
 Requires Node.js 22.15+ in the 22.x series, or Node.js 23.8 or later. To see your totals, run:
@@ -33,6 +35,14 @@ On first launch, you can download model prices or continue with local rates. Est
 In this example, Claude Code accounts for 41.9% of tokens but 65.5% of estimated cost. Expand that row to compare usage and cost by model.
 
 To review a longer period, drag across several days on the **Calendar**. You can inspect sessions for those dates or export the report as an image.
+
+### Import xAI usage
+
+Go to **Settings → All usage data**, click **Import xAI usage CSV**, and choose your `personal-unified-usage-*.csv` file. The toolbar on **Today** and **Calendar** also opens the same dialog.
+
+The preview includes all products by default. Expand **Import scope** to change the selection. After confirmation, Calendar selects the date range of the new records. They appear together under **xAI products**. You can also run `toksight models --client xai`. Reimporting overlapping exports won't double-count usage.
+
+Estimates use current model prices, not the amounts billed in the CSV. The reference rate for `grok-bot-default` is Claude Opus 5.5. Grok Build rows without a model use `grok-build-latest`. Unpriced requests still count toward token totals. The original CSV, account IDs and email addresses are not stored.
 
 ## Guides
 

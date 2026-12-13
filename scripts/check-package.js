@@ -236,6 +236,23 @@ async function main() {
     const afterReset = await (await fetch(url + '/api/data')).json();
     assert.ok(afterReset.totals.costUsd > 0);
     console.log('OK installed price reset and local rebuild preserve usage');
+
+    const csv = await readFile(path.join(root, 'test', 'fixtures', 'xai', 'unified-usage.csv'));
+    const importXai = async (query = '') => {
+      const response = await fetch(url + '/api/import/xai' + query, { method: 'POST', headers: { 'content-type': 'text/csv' }, body: csv });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    assert.equal((await importXai('?preview=1')).newEntries, 8);
+    assert.equal((await (await fetch(url + '/api/data?client=xai')).json()).totals.requests, 0);
+    assert.equal((await importXai()).imported, 8);
+    assert.equal((await importXai()).duplicates, 8);
+    assert.equal((await fetch(url + '/api/refresh', { method: 'POST' })).status, 200);
+    const usage = await (await fetch(url + '/api/data?client=xai')).json();
+    assert.equal(usage.clients.xai.totalTokens, 253);
+    const cliUsage = await run(process.execPath, [cli, '--offline', '--client', 'xai', '--json'], { env });
+    assert.deepEqual(JSON.parse(cliUsage.stdout).totals, usage.totals);
+    console.log('OK installed xAI CSV preview, deduplication, refresh and CLI totals');
     console.log(`Package check passed: toksight ${pkg.version}`);
   } catch (err) {
     if (output) console.error(output);

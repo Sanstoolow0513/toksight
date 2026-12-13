@@ -10,6 +10,7 @@
 | 最近七天每天用了多少 token | `toksight daily --week` |
 | Codex CLI 每个月的用量 | `toksight monthly --client codex` |
 | 今天各模型的用量和参考费用 | `toksight models --today` |
+| [从网页导入](web-report.md#导入-xai-用量)的 xAI 系列产品用量 | `toksight models --client xai` |
 | 本月参考费用最高的五个会话 | `toksight sessions --month --top 5` |
 
 ## 筛选工具和日期

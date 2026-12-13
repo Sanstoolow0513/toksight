@@ -90,6 +90,20 @@ function antigravityGeminiBase(key) {
   return match && EFFORT.has(match[2]) ? match[1] : null;
 }
 
+// Keep the logged model ID in reports. Effort variants prefer exact prices;
+// the bot endpoint explicitly references Opus unless overridden by the user.
+function clientReference(key, client) {
+  if (client === 'antigravity') {
+    const name = antigravityGeminiBase(key);
+    return name && { name, provider: 'google' };
+  }
+  if (client !== 'xai') return null;
+  if (key === 'grok-bot-default') return { name: 'claude-opus-5-5', provider: 'anthropic', referenceOnly: true };
+  const match = /^((grok|gemini|claude)-[a-z0-9.-]+)-([a-z]+)$/.exec(key);
+  if (!match || !EFFORT.has(match[3])) return null;
+  return { name: match[1], provider: { grok: 'xai', gemini: 'google', claude: 'anthropic' }[match[2]] };
+}
+
 function findPrice({ exact, aliases, normalized }, key, alias = priceAlias(key)) {
   const candidates = [exact.get(key), aliases.get(key), exact.get(alias), aliases.get(alias), normalized.get(alias)];
   const index = candidates.findIndex(Boolean);
@@ -97,6 +111,9 @@ function findPrice({ exact, aliases, normalized }, key, alias = priceAlias(key))
 }
 
 export function storedPriceFor(model, record, entry = null, client = entry?.client) {
+  // Per-model snapshot fallbacks can outlive a removed catalog rate. Unified
+  // imports use only current rates, including any restored into the catalog.
+  if (client === 'xai') return null;
   // Recheck catalog-backed rates because multiple clients can log the same ID.
   if (record?.source === 'litellm' || (record?.source === 'user' && record.name && record.scope === 'default')) {
     if (!storedLookups.has(record)) storedLookups.set(record, createPriceLookup([record]));
@@ -173,7 +190,7 @@ export function createPriceLookup(records) {
     const key = priceModelKey(routerPrefix ? name.slice(11) : name), alias = priceAlias(key);
     if (!key) return null;
     const reference = KIMI_CODE_REFERENCE_MODELS.get(key);
-    const geminiBase = client === 'antigravity' && !routerPrefix ? antigravityGeminiBase(key) : null;
+    const variant = routerPrefix ? null : clientReference(key, client);
     const matches = [];
     // Source priority comes first; within a source, exact names precede
     // normalized aliases. Ambiguous aliases never displace an exact entry.
@@ -181,8 +198,8 @@ export function createPriceLookup(records) {
       const rawProvider = entry?.pricingProvider ?? entry?.providerId;
       const provider = nativeChannel(rawProvider === 'kimi-code' && reference ? 'moonshot' : rawProvider);
       if (index.source !== 'user' && (routerPrefix || provider && provider !== nativeChannel(index.provider))) continue;
-      const direct = findPrice(index, key, alias);
-      const fallbackKey = reference ?? (index.source === 'user' || index.provider === 'google' ? geminiBase : null);
+      const direct = variant?.referenceOnly && index.source !== 'user' ? null : findPrice(index, key, alias);
+      const fallbackKey = reference ?? (variant && (index.source === 'user' || index.provider === variant.provider) ? variant.name : null);
       const fallback = !direct && fallbackKey ? findPrice(index, fallbackKey) : null;
       const match = direct ?? (fallback ? { ...fallback, priority: 0 } : null);
       if (match && index.source === 'user') return applyOfficialRules(priceForContext(match.record, entry), entry);

@@ -9,5 +9,6 @@ dist/
 frontend/.next/
 frontend/out/
 usage-events-*.csv
+/personal-unified-usage-*.csv
 .codex/
 .grok/

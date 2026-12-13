@@ -5,6 +5,7 @@
 ## 使用指南
 
 - [命令行查询与筛选](cli.md) · [客户端与数据目录](collectors.md#客户端与数据目录) · [查看与导出网页报告](web-report.md#查看与导出报告)
+- [导入 xAI 统一用量 CSV](web-report.md#导入-xai-用量) · [CSV 字段与计数规则](collectors.md#xai-统一用量-csv)
 - [token 统计与缓存命中率](data-contract.md#标准记录) · [费用估算](storage-pricing.md#价格目录与费用归属) · [自定义单价](local-pricing.md#自定义单价)
 - [本地备份与合并](storage-pricing.md#数据库备份) · [GitHub 备份与恢复](github-backup.md) · [JSON 输出](cli.md#json-输出)
 

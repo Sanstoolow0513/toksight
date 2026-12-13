@@ -49,6 +49,7 @@
     --agent-zcode: #8c5aa8;
     --agent-gemini: #007c98;
     --agent-antigravity: #996d16;
+    --agent-xai: var(--ink);
     --agent-other: #8a898e;
     /* Absence (future days, unpriced): use a flat fill. */
     --empty: var(--surface-3);
