@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { identifyUsage } from '../usageidentity.js';
 import path from 'node:path';
 import { listDirectory, readJsonl, walkFiles } from '../fsutils.js';
 
@@ -40,7 +41,7 @@ export async function collect({ env, home, roots } = {}) {
       try {
         await readJsonl(file, row => {
           const entry = usageEntry(row, session.name);
-          if (entry) steps.set(row.step_index, entry);
+          if (entry) steps.set(row.step_index, identifyUsage(entry, row.step_index));
         });
         transcripts.add(session.name);
       } catch (err) {

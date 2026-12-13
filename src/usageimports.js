@@ -1,56 +1,31 @@
-// Portable identities use usage fields, never cost or machine-specific paths.
-// Occurrence numbers preserve identical requests within a snapshot. Without
-// source event IDs, changed timestamps/models/token counts are distinct usage.
-import { createHash } from 'node:crypto';
+// Read-only CLI adapters. A query never creates or upgrades a database.
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { decodePriceRecord, storedPriceFor } from './pricecatalog.js';
 import { readPriceSources, priceEnabled } from './priceselection.js';
 import { createHistoricalPriceLookup } from './pricehistory.js';
+import { readEventRows, SCHEMA_VERSION } from './usageevents.js';
+import { readLegacyUsage } from './dbtransfer.js';
 
-export function usageRows(rows) {
-  const counts = new Map();
-  return rows.map((row) => {
-    const entry = row.entry ?? JSON.parse(row.data_json);
-    // The unified export identifies each charge even across overlapping
-    // windows, reordered files, and requests with identical token counts.
-    if (entry.client === 'xai') return { ...row, entry, fingerprint: xaiFingerprint(entry) };
-    const identity = createHash('sha256').update(JSON.stringify([
-      entry.client, entry.sessionId, entry.timestamp, entry.model,
-      entry.inputTokens, entry.outputTokens, entry.reasoningTokens,
-      entry.cacheReadTokens, entry.cacheWriteTokens,
-    ])).digest('hex');
-    const occurrence = counts.get(identity) ?? 0;
-    counts.set(identity, occurrence + 1);
-    return { ...row, entry, fingerprint: `${identity}:${occurrence}` };
-  });
-}
-
-export function xaiFingerprint(entry) {
-  return 'xai:' + entry.billingItemHash;
-}
-
-export function mergeUsageRows(local, imported) {
-  const merged = new Map(usageRows(local).map((row) => [row.fingerprint, row]));
-  for (const row of imported) {
-    const previous = merged.get(row.fingerprint);
-    if (!previous || (!previous.reported_cost && row.reported_cost)) merged.set(row.fingerprint, row);
-  }
-  return [...merged.values()];
-}
-
-// CLI collection reads durable imports without creating or modifying a DB.
-export function readUsageImports(file, warnings = []) {
+export function readStoredUsage(file, warnings = [], filters = {}) {
   if (!existsSync(file)) return [];
   let db;
   try {
     db = new DatabaseSync(file, { readOnly: true });
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_imports'").get()) return [];
-    return db.prepare('SELECT * FROM usage_imports ORDER BY rowid').all().map((row) => ({
-      ...row, entry: JSON.parse(row.data_json),
-    })).filter((row) => row.entry.client !== 'cursor').map((row) => ({ ...row, price: JSON.parse(row.price_json) }));
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN');
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+    const meta = tables.has('snapshot_meta') && db.prepare('SELECT * FROM snapshot_meta WHERE id=1').get();
+    if (!meta) return [];
+    if (meta.schema_version === 1) return readLegacyUsage(db, meta, tables);
+    if (meta.schema_version !== SCHEMA_VERSION) throw new Error('unsupported database version');
+    if (db.prepare('PRAGMA user_version').get().user_version !== SCHEMA_VERSION) throw new Error('inconsistent database version');
+    const rows = readEventRows(db, filters);
+    const filtered = filters.clients || filters.since != null || filters.until != null;
+    const count = filtered ? db.prepare('SELECT count(*) AS n FROM usage_events').get().n : rows.length;
+    if (count !== meta.entry_count) throw new Error('incomplete snapshot');
+    return rows;
   } catch (err) {
-    warnings.push(`toksight: cannot read imported usage (${err.message})`);
+    warnings.push(`toksight: cannot read saved usage (${err.message})`);
     return [];
   } finally { db?.close(); }
 }
@@ -60,6 +35,7 @@ export function readStoredPriceFor(file, warnings = []) {
   let db;
   try {
     db = new DatabaseSync(file, { readOnly: true });
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN');
     const selectedSources = readPriceSources(db);
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
     const meta = tables.has('snapshot_meta') ? db.prepare('SELECT model_prices_json FROM snapshot_meta WHERE id = 1').get() : null;
@@ -73,8 +49,8 @@ export function readStoredPriceFor(file, warnings = []) {
       .filter((row) => row.scope === 'default' && priceEnabled(row, selectedSources)).map(decodePriceRecord) : [];
     const history = tables.has('price_history') ? db.prepare('SELECT * FROM price_history').all().filter((row) => priceEnabled(JSON.parse(row.record_json), selectedSources)) : [];
     const lookup = createHistoricalPriceLookup(history, catalog);
-    const priceFor = (model, client, entry = null) => {
-      const fallback = prices.get(model);
+    const priceFor = (model, client, entry = null, eventPrice = null) => {
+      const fallback = eventPrice ?? prices.get(model);
       return lookup(model, client, entry) ?? (priceEnabled(fallback, selectedSources) ? storedPriceFor(model, fallback, entry, client) : null);
     };
     priceFor.selectedSources = selectedSources;

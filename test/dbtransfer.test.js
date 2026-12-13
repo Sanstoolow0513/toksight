@@ -53,17 +53,18 @@ test('SQLite backup includes WAL and prices; merging is durable, idempotent and 
   assert.equal(observer.read().entries.length, 4);
   assert.deepEqual([target.importDatabase(bytes).imported, target.read().entries.length], [0, 4]);
   target.replace(collected([]));
-  assert.equal(target.read().entries.length, 3, 'all imported rows survive refresh, including those originally local');
+  assert.equal(target.read().entries.length, 4, 'both local and imported history survive an empty scan');
+  assert.equal(target.read().historyEntries, 1, 'only the non-imported local record is eligible for cleanup');
   assert.equal(target.read().reportedCosts.has(target.read().entries.find((e) => e.sessionId === 'reported')), true);
-  assert.equal(third.importDatabase(target.exportDatabase()).entries, 3);
+  assert.equal(third.importDatabase(target.exportDatabase()).entries, 4);
   assert.equal(third.importDatabase(bytes).duplicates, 3);
 
   const cli = await collectAll({ offline: true, clients: null, since: null, until: null }, ctx);
-  assert.equal(cli.entries.length, 3);
-  assert.equal(buildCostCoverage(cli.entries, cli).sources.reported.requests, 1);
-  assert.equal(cli.perClient.find((c) => c.id === 'opencode').entries.length, 3);
+  assert.equal(cli.entries.length, 4);
+  assert.equal(buildCostCoverage(cli.entries, cli).sources.reported.requests, 2);
+  assert.equal(cli.perClient.find((c) => c.id === 'opencode').entries.length, 4);
   const filtered = await collectAll({ offline: true, clients: ['opencode'], since: null, until: null }, ctx);
-  assert.equal(filtered.entries.length, 3);
+  assert.equal(filtered.entries.length, 4);
 });
 
 test('overlapping backups preserve identical occurrences and known charges; a reported cost fills an estimate', () => {
@@ -102,19 +103,20 @@ test('Gemini CLI and Antigravity CLI usage survives backup and repeated import',
 test('upgraded databases and legacy backups ignore retired clients and non-first-party rates without discarding reported charges', async (t) => {
   const ctx = await fixture(t);
   const sourceFile = path.join(ctx.dir, 'legacy.sqlite');
-  const source = createUsageDatabase({ file: sourceFile });
   const target = createUsageDatabase({ file: ':memory:' });
-  ctx.cleanup.push(() => { source.close(); target.close(); });
+  ctx.cleanup.push(() => target.close());
   const entries = ['old-public', 'old-reseller', 'old-builtin', 'gpt-example', 'charged'].map((model) =>
     entry({ model, sessionId: model, costUsd: model === 'charged' ? 7 : 0.141 }));
-  source.replace(collected(entries, [entries.at(-1)]));
   const native = priceRecord({ ...rate, name: 'gpt-example', source: 'litellm', provider: 'openai' });
   const retired = { ...native, source: 'openai', name: 'old-public', modelId: 'old-public' };
   const reseller = { ...native, provider: 'azure', name: 'old-reseller', modelId: 'old-reseller' };
   const builtin = { ...native, source: 'builtin', name: 'old-builtin', modelId: 'old-builtin' };
-  source.updatePriceCatalog({ records: [native], sources: ['litellm'], sourceDetails: {} }, '2026-09-01T00:00:00.000Z');
   const legacy = new DatabaseSync(sourceFile);
   try {
+    legacy.exec(readFileSync(new URL('./fixtures/database/v1.sql', import.meta.url), 'utf8'));
+    entries.forEach((e, i) => legacy.prepare('INSERT INTO entries VALUES (?,?,?,?,?)')
+      .run(i, e.client, e.timestamp, JSON.stringify(e), e === entries.at(-1) ? 1 : 0));
+    legacy.prepare('UPDATE snapshot_meta SET entry_count=?').run(entries.length);
     legacy.exec("DELETE FROM model_prices WHERE source = 'user'; CREATE TABLE cursor_imports (fingerprint TEXT, data_json TEXT)");
     legacy.prepare('INSERT INTO cursor_imports VALUES (?, ?)').run('old:0', 'retired format');
     legacy.prepare('INSERT INTO entries VALUES (?, ?, ?, ?, ?)').run(99, 'cursor', null, '{"client":"cursor"}', 0);
@@ -129,10 +131,16 @@ test('upgraded databases and legacy backups ignore retired clients and non-first
       putPrice.run(row.scope, row.source, row.modelId, row.name, row.provider, row.input, row.cacheRead, row.cacheWrite, row.output, 'retired metadata');
     }
     const putHistory = legacy.prepare('INSERT INTO price_history VALUES (?, ?, ?, ?)');
+    putPrice.run(native.scope, native.source, native.modelId, native.name, native.provider,
+      native.input, native.cacheRead, native.cacheWrite, native.output, 'null');
+    putHistory.run(historyPriceKey(native), '2026-09-01T00:00:00.000Z', priceSignature(native), JSON.stringify(native));
     for (const row of [retired, reseller, builtin]) {
       putHistory.run(historyPriceKey(row), '2026-09-01T00:00:00.000Z', priceSignature(row), JSON.stringify(row));
     }
   } finally { legacy.close(); }
+  assert.equal(readDatabaseBackup(readFileSync(sourceFile)).rows.length, 5);
+  const source = createUsageDatabase({ file: sourceFile });
+  ctx.cleanup.push(() => source.close());
   assert.deepEqual(source.read().entries.map(r => r.costUsd == null ? null : Number(r.costUsd.toFixed(6))), [null, null, null, 0.141, 7]);
   assert.deepEqual(source.priceCatalog().records.map(r => r.name), ['gpt-example']);
   assert.equal(source.priceStatus().revisions, 1);
@@ -161,8 +169,8 @@ test('invalid, future-version and incomplete databases fail before changing comm
   for (const sql of [
     'UPDATE snapshot_meta SET schema_version = 99',
     'UPDATE snapshot_meta SET entry_count = 9',
-    "UPDATE entries SET data_json = '{}'",
-    'CREATE VIEW malicious AS SELECT * FROM entries',
+    "UPDATE usage_events SET input_tokens = 999",
+    'CREATE VIEW malicious AS SELECT * FROM usage_events',
   ]) {
     const file = path.join(ctx.dir, 'invalid.sqlite');
     await writeFile(file, db.exportDatabase());
@@ -195,6 +203,8 @@ test('web database export includes every agent and date regardless of report sta
   const service = createWebDataService({ offline: true, clients: ['opencode'], since: Date.parse('2026-01-01'), until: null, top: 20 }, { database: db });
   t.after(() => service.close());
   assert.equal((await service()).totals.requests, 1);
+  assert.deepEqual((await service()).snapshot.scans.map(s => s.client), ['opencode']);
+  assert.deepEqual((await service.calendar()).snapshot.scans.map(s => s.client), ['opencode']);
   assert.equal(readDatabaseBackup(await service.exportDatabase()).rows.length, 2);
 });
 
@@ -205,11 +215,11 @@ test('a write failure rolls the entire import back and a concurrent web refresh 
   target.replace(collected([entry({ sessionId: 'original' })]));
   source.replace(collected([entry({ sessionId: 'first' }), entry({ sessionId: 'reject' })]));
   const sql = new DatabaseSync(ctx.file);
-  sql.exec(`CREATE TRIGGER fail_import BEFORE INSERT ON usage_imports
-    WHEN json_extract(NEW.data_json, '$.sessionId') = 'reject'
+  sql.exec(`CREATE TRIGGER fail_import BEFORE INSERT ON usage_events
+    WHEN (SELECT session_id FROM usage_sessions WHERE id=NEW.session_ref) = 'reject'
     BEGIN SELECT RAISE(ABORT, 'injected write failure'); END`);
   assert.throws(() => target.importDatabase(source.exportDatabase()), /injected write failure/);
-  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM usage_imports').get().n, 0);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM usage_sources WHERE import_kind IS NOT NULL').get().n, 0);
   assert.deepEqual(target.read().entries.map((e) => e.sessionId), ['original']);
   sql.exec('DROP TRIGGER fail_import'); sql.close();
   let finish;
@@ -219,6 +229,6 @@ test('a write failure rolls the entire import back and a concurrent web refresh 
   const importing = get.importDatabase(source.exportDatabase());
   finish(collected([entry({ sessionId: 'rescanned' })]));
   await refresh;
-  assert.equal((await importing).entries, 3);
-  assert.deepEqual(new Set(target.read().entries.map((e) => e.sessionId)), new Set(['rescanned', 'first', 'reject']));
+  assert.equal((await importing).entries, 4);
+  assert.deepEqual(new Set(target.read().entries.map((e) => e.sessionId)), new Set(['original', 'rescanned', 'first', 'reject']));
 });

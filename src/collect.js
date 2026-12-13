@@ -8,28 +8,26 @@ import os from 'node:os';
 import { clients } from './clients/index.js';
 import { computeCost, getPricing } from './pricing.js';
 import { priceEnabled } from './priceselection.js';
-import { storedPriceFor } from './pricecatalog.js';
 import { databasePath } from './database.js';
-import { mergeUsageRows, readUsageImports, readStoredPriceFor } from './usageimports.js';
+import { readStoredUsage, readStoredPriceFor } from './usageimports.js';
+import { mergeLiveRows, sourceKey, usageRows } from './usageidentity.js';
+import { validateUsage } from './dbtransfer.js';
 import { bindProvider, readProviderBindings } from './providerbindings.js';
 
 // Collects every client, applies filters, prices the result. `env`/`home` are
 // threaded through to the parsers and pricing config so tests can point the
 // whole pipeline at fixtures. Entries are never mutated here: pricing produces
-// copies, so the per-client entry lists stay exactly what the parsers emitted.
-export async function collectAll(opts, { env = process.env, home = os.homedir() } = {}) {
+// copies, so the per-client entry lists keep their pre-estimation amounts.
+export async function collectAll(opts, { env = process.env, home = os.homedir(), forSnapshot = false, reportOnly = false } = {}) {
   const warnings = [];
   const savedPriceFor = readStoredPriceFor(databasePath({ env, home }), warnings);
   const basePricing = await getPricing({ offline: opts.offline || savedPriceFor.hasLocalPrices, env, home, selectedSources: savedPriceFor.selectedSources });
   warnings.push(...basePricing.warnings);
-  const bindings = readProviderBindings({ env, home }, warnings);
+  const fallbacks = new WeakMap();
   const currentPriceFor = (model, client, entry) => {
     const current = basePricing.priceFor(model, client, entry);
-    return current?.source === 'user' ? current : savedPriceFor(model, client, entry) ?? current;
+    return current?.source === 'user' ? current : savedPriceFor(model, client, entry, fallbacks.get(entry)) ?? current;
   };
-  const imported = readUsageImports(databasePath({ env, home }), warnings);
-  const importedPrices = new Map(imported.filter((r) => priceEnabled(r.price, savedPriceFor.selectedSources)).map((r) => [r.entry.model, r.price]));
-  const estimatedImports = new WeakSet();
 
   const ids = Object.keys(clients);
   // Roots are resolved with the same injected env/home the collectors see,
@@ -42,52 +40,96 @@ export async function collectAll(opts, { env = process.env, home = os.homedir() 
   );
 
   const perClient = [];
+  const scans = [];
   const all = [];
   ids.forEach((id, i) => {
     const r = results[i];
-    let entries = [];
+    let entries = [], problems = [];
     if (r.status === 'fulfilled') {
-      entries = r.value.entries;
-      warnings.push(...r.value.warnings);
+      problems = [...r.value.warnings];
+      const seen = new Set();
+      let invalid = 0;
+      for (const entry of r.value.entries) {
+        try {
+          validateUsage(entry, entry.costUsd == null ? 0 : 1);
+          if (entry.client !== id) { invalid++; continue; }
+          const key = sourceKey(entry);
+          if (key && seen.has(key)) continue;
+          if (key) seen.add(key);
+          entries.push(entry);
+        } catch { invalid++; }
+      }
+      if (invalid) problems.push(`${id}: skipped ${invalid} invalid usage records`);
     } else {
       const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
-      warnings.push(`${id}: collection failed (${reason})`);
+      problems.push(`${id}: collection failed (${reason})`);
     }
-    if (imported.some((row) => row.entry.client === id)) {
-      entries = mergeUsageRows(entries.map((entry) => ({ entry, reported_cost: entry.costUsd == null ? 0 : 1 })),
-        imported.filter((row) => row.entry.client === id)).map((row) => {
-        let entry = row.entry;
-        if (!row.reported_cost && row.price_json !== undefined) {
-          entry = { ...entry, costUsd: null };
-          estimatedImports.add(entry);
+    warnings.push(...problems);
+    if (id !== 'xai') scans.push({ id, entries, warnings: problems,
+      status: r.status === 'rejected' ? 'failed' : problems.length ? 'partial' : 'ok' });
+    perClient.push({ id, label: clients[id].label, roots: rootsById.get(id), entries });
+  });
+
+  // A writer reconciles under BEGIN IMMEDIATE. The CLI merges in memory
+  // without writing. Only the report dispatcher opts out of loading history
+  // outside its filters; env and general callers need complete perClient data.
+  const stored = new Map();
+  if (!forSnapshot) {
+    const filters = reportOnly ? { clients: opts.clients, since: opts.since, until: opts.until } : {};
+    if (filters.since != null || filters.until != null) {
+      filters.sourceKeys = [];
+      for (const client of perClient) {
+        for (const entry of filterEntries(client.entries, opts).entries) {
+          const key = sourceKey(entry);
+          if (key) filters.sourceKeys.push(key);
         }
+      }
+    }
+    for (const row of readStoredUsage(databasePath({ env, home }), warnings, filters)) {
+      if (!stored.has(row.entry.client)) stored.set(row.entry.client, []);
+      stored.get(row.entry.client).push(row);
+    }
+  }
+  for (const client of perClient) {
+    const { id, entries } = client;
+    if (stored.has(id)) {
+      const observed = usageRows(entries.map((entry) => ({ entry, reported_cost: entry.costUsd == null ? 0 : 1 })));
+      client.entries = mergeLiveRows(stored.get(id), observed).map((row) => {
+        const entry = !row.reported_cost && row.entry.costUsd != null ? { ...row.entry, costUsd: null } : row.entry;
+        if (priceEnabled(row.price, savedPriceFor.selectedSources)) fallbacks.set(entry, row.price);
         return entry;
       });
     }
-    perClient.push({ id, label: clients[id].label, roots: rootsById.get(id), entries });
     // Loop, not spread: `all.push(...entries)` hits the ~65k argument limit
     // on machines with very large histories.
-    for (const e of entries) all.push(e);
-  });
+    for (const e of client.entries) all.push(e);
+  }
 
-  const filteredResult = filterEntries(all.map((entry) => {
-    const bound = bindProvider(entry, bindings);
-    if (estimatedImports.has(entry)) estimatedImports.add(bound);
-    return bound;
-  }), opts);
-  warnings.push(...filteredResult.warnings);
   const pricing = {
     ...basePricing,
-    priceFor: (model, client, entry = null) => currentPriceFor(model, client, entry) ?? storedPriceFor(model, importedPrices.get(model), entry, client),
+    priceFor: currentPriceFor,
     sourceDetails: { ...basePricing.sourceDetails, ...savedPriceFor.sourceDetails },
     sources: { ...basePricing.sources, ...Object.fromEntries(Object.entries(savedPriceFor.sourceDetails ?? {}).map(([source, detail]) => [source, detail.state])) },
   };
+  // The snapshot writer persists only original observations. Binding and
+  // estimating happen once when it reads the committed union, not twice.
+  if (forSnapshot) return { entries: all, warnings, pricing, perClient, scans };
+  const bindings = readProviderBindings({ env, home }, warnings);
+  const filteredResult = filterEntries(all.map((entry) => {
+    const bound = bindProvider(entry, bindings);
+    if (fallbacks.has(entry)) fallbacks.set(bound, fallbacks.get(entry));
+    return bound;
+  }), opts);
+  warnings.push(...filteredResult.warnings);
   const reportedCosts = new WeakSet();
   const entries = filteredResult.entries.map((e) => {
-    if (e.costUsd != null && !estimatedImports.has(e)) reportedCosts.add(e);
+    if (e.costUsd != null) reportedCosts.add(e);
     const price = pricing.priceFor(e.model, e.client, e);
     const costUsd = computeCost(e, price);
-    return costUsd === e.costUsd ? e : { ...e, costUsd };
+    if (costUsd === e.costUsd) return e;
+    const priced = { ...e, costUsd };
+    if (fallbacks.has(e)) fallbacks.set(priced, fallbacks.get(e));
+    return priced;
   });
 
   return { entries, warnings, pricing, perClient, reportedCosts };

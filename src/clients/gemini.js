@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { identifyReplay, identifyUsage } from '../usageidentity.js';
 import path from 'node:path';
 import { listDirectory, readJson, readJsonl, walkFiles } from '../fsutils.js';
 
@@ -63,7 +64,7 @@ async function readSession(file, requests, imports) {
     const entry = {
       client: id, sessionId, directory, title: null, cacheWriteTokens: 0, costUsd: null, ...fields,
     };
-    requests.set(JSON.stringify([sessionId, messageId]), { identity, entry });
+    requests.set(JSON.stringify([sessionId, messageId]), { identity, entry: identifyUsage(entry, messageId) });
   }
 }
 
@@ -74,7 +75,7 @@ function resolveImports(requests, imports) {
   for (const { identity, entry } of requests.values()) {
     const importedAt = imports.get(entry.sessionId);
     if (importedAt === undefined || (entry.timestamp !== null && entry.timestamp > importedAt)) {
-      entries.push(entry);
+      entries.push(identifyReplay(entry, identity));
       if (imports.size) originals.add(identity);
       continue;
     }
@@ -85,7 +86,7 @@ function resolveImports(requests, imports) {
     }
   }
   for (const [identity, { entry }] of copies) {
-    if (!originals.has(identity)) entries.push(entry);
+    if (!originals.has(identity)) entries.push(identifyReplay(entry, identity, true));
   }
   return entries;
 }

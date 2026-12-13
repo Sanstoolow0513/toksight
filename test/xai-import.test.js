@@ -157,8 +157,8 @@ test('current prices, not CSV charges or price history, drive xAI estimates acro
   assert.equal(db.replace(collected).entries.length, 8);
   const sql = new DatabaseSync(db.file, { readOnly: true });
   try {
-    assert.equal(sql.prepare("SELECT count(*) AS n FROM entries WHERE client = 'xai'").get().n, 0);
-    assert.equal(sql.prepare('SELECT count(*) AS n FROM usage_imports').get().n, 8);
+    assert.equal(sql.prepare("SELECT count(*) AS n FROM usage_events WHERE client='xai'").get().n, 8);
+    assert.equal(sql.prepare("SELECT count(*) AS n FROM usage_sources WHERE local_state IS NULL AND import_kind='xai' AND price_id IS NULL").get().n, 8);
   } finally { sql.close(); }
   const backup = db.exportDatabase();
   assert.equal(readDatabaseBackup(backup).rows.length, 8);
@@ -205,7 +205,7 @@ test('an xAI import waits for a running scan and never replaces other agents or 
     assert.equal((await get(new URLSearchParams('client=xai'))).totals.requests, 0);
     assert.equal((await get.refresh()).entries, 9);
     const all = await collectAll(base, ctx);
-    assert.equal(all.entries.length, 8, 'CLI reads imports without access to the injected scan');
+    assert.equal(all.entries.length, 9, 'CLI keeps the last local record alongside imported history');
     assert.equal(all.perClient.find((client) => client.id === 'xai').entries.length, 8);
   } finally { get.close(); }
 });
@@ -216,9 +216,9 @@ test('empty and duplicate-only imports are no-ops, and bad writes roll back ever
   assert.equal(db.read(), null);
   const sql = new DatabaseSync(db.file);
   try {
-    sql.exec("CREATE TRIGGER fail_import BEFORE INSERT ON usage_imports WHEN (SELECT count(*) FROM usage_imports) = 1 BEGIN SELECT RAISE(ABORT, 'test rollback'); END");
+    sql.exec("CREATE TRIGGER fail_import BEFORE INSERT ON usage_sources WHEN (SELECT count(*) FROM usage_sources) = 1 BEGIN SELECT RAISE(ABORT, 'test rollback'); END");
     assert.throws(() => db.importXai(sample), /test rollback/);
-    assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM usage_imports').get().n, 0);
+    assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM usage_events').get().n, 0);
     sql.exec('DROP TRIGGER fail_import');
   } finally { sql.close(); }
   const result = db.importXai(Buffer.from([header, first, first].join('\n')));
@@ -235,13 +235,13 @@ test('backups reject a tampered xAI identity or reported cost before merging', (
   const original = db.exportDatabase();
   const file = path.join(home, 'changed.sqlite');
   for (const update of [
-    "SET data_json = json_set(data_json, '$.billingItemHash', 'bad')",
-    "SET data_json = json_set(data_json, '$.billingItemHash', lower(hex(randomblob(32))))",
-    "SET data_json = json_set(data_json, '$.costUsd', 10), reported_cost = 1",
+    "SET extra_json = json_set(extra_json, '$.billingItemHash', 'bad')",
+    "SET extra_json = json_set(extra_json, '$.billingItemHash', lower(hex(randomblob(32))))",
+    "SET cost_usd = 10, reported_cost = 1",
   ]) {
     writeFileSync(file, original);
     const sql = new DatabaseSync(file);
-    try { sql.exec('UPDATE usage_imports ' + update); } finally { sql.close(); }
+    try { sql.exec('UPDATE usage_events ' + update); } finally { sql.close(); }
     assert.throws(() => db.importDatabase(readFileSync(file)), { code: 'BAD_DATABASE' });
   }
   assert.equal(db.read().entries.length, 8);

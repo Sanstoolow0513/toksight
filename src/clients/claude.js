@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl } from '../fsutils.js';
+import { identifyUsage } from '../usageidentity.js';
 
 export const id = 'claude';
 export const label = 'Claude Code';
@@ -60,6 +61,7 @@ export async function collect({ env, home, roots } = {}) {
       };
 
       const messageId = msg.id || '';
+      identifyUsage(entry, messageId);
       const key = `${o.sessionId || file}/${messageId}`;
       if (messageId) {
         const idx = seen.get(key);

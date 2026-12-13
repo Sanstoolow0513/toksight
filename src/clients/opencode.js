@@ -2,6 +2,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { walkFiles, readJson, pathExists } from '../fsutils.js';
 import { openSqliteReadOnly } from './sqlite.js';
+import { identifyUsage } from '../usageidentity.js';
+import { sqliteRows } from '../sqliterows.js';
 
 export const id = 'opencode';
 export const label = 'OpenCode';
@@ -71,11 +73,11 @@ async function collectFromDb(base, warnings) {
       const query = `SELECT ${columns}, ${metadata} FROM ${messages} m ${join}
                      ${current ? "WHERE m.type = 'assistant'" : ''}`;
       try {
-        for (const row of db.prepare(query).iterate()) {
+        for (const row of sqliteRows(db, query)) {
           if (!current && seen.has(row.id)) continue;
           const entry = dbEntry(row, current);
           if (!entry) continue;
-          entries.push(entry);
+          entries.push(identifyUsage(entry, row.id));
           if (current && row.id != null && tables.has('message')) seen.add(row.id);
         }
       } catch (err) {
@@ -151,7 +153,7 @@ async function collectFromJson(root, warnings) {
     const cacheWrite = cache.write ?? 0;
     if (!input && !output && !cacheRead && !cacheWrite) continue;
 
-    entries.push({
+    entries.push(identifyUsage({
       client: id,
       sessionId: o.sessionID || path.basename(path.dirname(file)),
       model: o.modelID || 'unknown',
@@ -165,7 +167,7 @@ async function collectFromJson(root, warnings) {
       costUsd: typeof o.cost === 'number' ? o.cost : null,
       directory: null,
       title: null,
-    });
+    }, o.id));
   }
   return entries;
 }

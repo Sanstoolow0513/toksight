@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl } from '../fsutils.js';
+import { identifyReplay } from '../usageidentity.js';
 
 export const id = 'codex';
 export const label = 'Codex CLI';
@@ -95,7 +96,7 @@ function appendUsage(entries, sessionId, events) {
     const cached = delta('cached_input_tokens');
     const output = delta('output_tokens');
     if (input <= 0 && output <= 0 && cached <= 0) continue;
-    entries.push({
+    const entry = {
       client: id,
       sessionId,
       model: model ?? 'unknown',
@@ -109,7 +110,9 @@ function appendUsage(entries, sessionId, events) {
       costUsd: null,
       directory,
       title: null,
-    });
+    };
+    if (time != null && total) identifyReplay(entry, [sessionId, time, snapshotKey(total), snapshotKey(last)]);
+    entries.push(entry);
   }
 }
 

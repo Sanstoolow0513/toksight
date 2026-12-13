@@ -1,7 +1,7 @@
 import { summarize } from './aggregate.js';
 import { products } from './clients/xai.js';
 import { computeCost } from './pricing.js';
-import { xaiFingerprint } from './usageimports.js';
+import { xaiFingerprint } from './usageidentity.js';
 
 export function xaiImportOptions(params) {
   const selected = params.has('products') ? params.get('products').split(',') : products;

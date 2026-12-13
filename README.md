@@ -44,6 +44,14 @@ The preview includes all products by default. Expand **Import scope** to change 
 
 Estimates use current model prices, not the amounts billed in the CSV. The reference rate for `grok-bot-default` is Claude Opus 5.5. Grok Build rows without a model use `grok-build-latest`. Unpriced requests still count toward token totals. The original CSV, account IDs and email addresses are not stored.
 
+## Local usage history
+
+Click **Refresh** or run `toksight refresh` to save new usage. Saved requests stay in reports even if the agent deletes its logs. Ordinary terminal reports combine live logs with saved history without writing usage to the database.
+
+Run `toksight prune-history` to preview local requests missing from the last successful scan. You can narrow the preview with `--client`, `--since` and `--until`. Repeat the same command with `--confirm` to delete the matching history. Current requests, CSV and backup imports, and agents whose most recent scan was incomplete are protected. This never modifies agent files.
+
+The first writable open of a v1 database saves a standalone copy under `backups/before-v2-*.sqlite` next to `usage.sqlite` before migrating. Keep that copy if you need the older version. v2 can import both v1 and v2 backups; older versions cannot read v2.
+
 ## Guides
 
 Detailed guides are in Chinese.

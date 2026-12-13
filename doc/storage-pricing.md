@@ -4,14 +4,36 @@
 
 ## 已提交快照
 
-src/database.js 维护 toksight 的 SQLite：snapshot_meta、entries、usage_imports、model_prices、price_updates，
-以及价格历史与偏好表。Web 启动预载已提交快照；没有快照才扫描 Agent。GET /api/data 只筛选快照。
-CLI refresh 和 POST /api/refresh 全量重扫并事务替换；失败保留旧数据，并发刷新共享采集/写入任务。
-SQLite data_version 发现其他进程提交。普通 CLI 仍由 collectAll 读取当前文件，并合并 usage_imports。
+网页报告的**刷新**和 `toksight refresh` 会将本次采集结果合并进 `usage.sqlite`。清理 Agent 的日志不会删除已保存的用量。若要主动清理仅来自本机、已经不在日志里的历史，先用 [`toksight prune-history` 预览](cli.md#保存与清理历史)，再加 `--confirm` 确认。
 
-价格页和 CLI reset-prices 清除价格、历史、缓存及存储回退，保留用量和导入，随后重新引导建库。
-打开数据库时删除 model_prices 中来源不是 litellm 或 user 的旧行；这些行已不参与计价和展示。
-具体事务与并发边界见[重置价格库](local-pricing.md#重置价格库)。
+### v2 表结构
+
+| 表 | 职责 |
+| --- | --- |
+| `usage_events` | 一条请求一行。客户端、时间、模型、五类 token、费用与自报标志分别存列；`extra_json` 保存可选提供商信息、缓存时长、xAI 账单摘要等 |
+| `usage_sessions` | 相同客户端、会话 ID、目录和标题只存一份。允许同一会话有不同的历史元数据；没有会话信息时不建空会话 |
+| `usage_sources` | 以 `event_id` 关联请求。`local_state` 是本机当前记录 `current`、保留历史 `history` 或空；`import_kind` 是备份 `backup`、统一用量 `xai` 或空。两种来源可以同时存在 |
+| `import_prices` | 相同的导入回退价只存一份 JSON，由 `usage_sources.price_id` 引用。回退价只供关联的请求使用 |
+| `collection_runs` | 每个客户端最近一次采集的时间、状态、有效记录数、警告与上次成功时间。手动导入的 xAI 不参与扫描 |
+| `snapshot_meta` | 版本、最近一次用量提交时间、去重后总请求数、警告和本机价格回退 |
+| `model_prices`、`price_history`、`price_updates`、`price_preferences`、`web_setup` | 价格目录、历史、更新状态、来源偏好和网页初始化设置 |
+
+### 写入与查询
+
+1. `collectAll` 全量读取本机日志。刷新时只把本次实际观察到的记录交给数据库，不把导入记录或历史冒充本机日志。
+2. `src/usageevents.js` 在 `BEGIN IMMEDIATE` 后按[请求身份](#导出与合并规则)与最新提交合并。成功采集（`ok`）的客户端才将未再出现的当前记录标为历史。部分成功（`partial`）仍可保存有效记录；失败（`failed`）或有警告时保留原状态，暂停该客户端的历史清理。日志重新出现时恢复为当前记录。请求、来源、价格和采集状态一同提交，写入错误整体回滚。
+3. Web 启动预载已提交快照，没有快照才自动采集。`GET /api/data` 和 `GET /api/calendar` 使用内存快照，SQLite `data_version` 变化时重新加载。并发刷新共享同一任务。
+4. 普通 CLI 报告只读合并日志和已保存记录。v2 按客户端和日期使用 `(client, timestamp)`、`(timestamp)` 索引缩小历史查询范围；补查无时间记录以保留日期警告，按来源 ID 匹配时间被修正的请求。`env` 读取所有客户端的完整记录。
+
+清理命令在写事务中重新计算匹配范围。只有 `local_state = 'history'`、`import_kind IS NULL` 且最近一次采集成功的请求能被删除。删除请求时外键级联删除对应来源，同时清理不再引用的会话信息，更新总数和提交时间。`reset-prices` 只清除[价格、价格历史和回退值](local-pricing.md#重置价格库)，保留用量。
+
+### 从 v1 升级
+
+普通查询和命令行 `export-db` 不会升级数据库，旧库可以先导出 v1 文件。命令行 `import-db` 会先校验输入，再打开目标库。第一次以可写方式打开 v1 时，`src/dbupgrade.js` 先用 `VACUUM INTO` 在数据库旁生成 `backups/before-v2-<随机标识>.sqlite`，包含 WAL 中已提交的内容，并核对完整性。文件含用量和会话元数据，请妥善保管。
+
+迁移在单个事务中合并旧表 `entries` 与 `usage_imports`，逐条核对请求字段、身份、来源、自报标志和回退价，再替换旧表并设置 `PRAGMA user_version = 2`。旧快照无法证明一条重叠记录的本机日志是否仍在，因此先保留导入标志，由下一次成功采集确认本机状态。已停用的 Cursor 记录单独保留，不参与统计。备份失败、备份期间旧数据发生变化或校验失败均不会提交迁移。成功后尝试压缩主库，迁移前的文件另行保留。
+
+新版可导入 v1、v2 备份。不要让新旧版本同时写同一数据库。若要回到旧版，停止相关服务，在单独的配置目录中使用迁移前副本；旧版不能读取 v2 后新增的记录。`TOKSIGHT_CONFIG_DIR` 可以指定独立目录。
 
 ## 数据库备份
 
@@ -36,11 +58,11 @@ CLI export-db / import-db 对应 Web GET /api/export/db / POST /api/import/db。
 导出用 VACUUM INTO 生成含已提交 WAL 数据的独立 SQLite。导入上限 256 MB；先验证文件头、schema、版本、
 完整性、行字段与身份，再原子合并；错误文件不改变目标库。
 
-导入记录保存在 usage_imports。身份包含客户端、会话、时间、模型和五类 token 数，不包含费用、标题或目录。
-occurrence 序号保留相同请求的多次出现，防止重叠备份双算。已有自报费用优先，导入自报金额可填补估价。
-备份价格补齐目的库缺失项，离线也可使用；目的库的偏好不被覆盖。
+`src/usageidentity.js` 优先匹配按客户端和会话限定的原生消息或步骤 ID 摘要，允许同一请求的流式更新修正原记录。没有稳定 ID 时，沿用 v1 的客户端、会话、时间、模型和五类 token 数的 SHA-256 摘要与出现序号，费用、标题和目录不参与身份。相同请求的多次出现分别保留，重叠备份不重复累计。没有原生 ID 的旧记录若连时间、模型或 token 数也变了，无法可靠判断是否为同一次请求。
 
-[xAI 统一用量](collectors.md#xai-统一用量-csv)有独立账单标识，使用 `xai:<billingItemHash>` 作为身份，不加出现序号。同一个标识只保留首次导入的用量；不同标识即使模型、时间和 token 完全相同也分别计数。确认导入时在同一写事务内重新查重并写入 `usage_imports`，备份恢复时校验摘要与身份。旧版 Cursor 导入表和旧客户端仍不参与报告。
+恢复时不沿用备份中的采集状态。即使本机已有相同请求，导入后也会保留其导入标志，清理历史时跳过该请求。已有自报费用优先；备份中的自报费用可替代估价，不会覆盖本机已修正的 token 数。备份中的价格目录可补齐目的库缺失的价格，不覆盖目的库偏好。单条记录携带的回退价不影响同名模型的其他请求。
+
+[xAI 统一用量](collectors.md#xai-统一用量-csv)使用 `xai:<billingItemHash>` 作为身份，不加出现序号。同一个标识只保留首次导入的用量；不同标识即使模型、时间和 token 完全相同也分别计数。确认导入时在同一写事务内重新查重并写入 `usage_events` 与 `usage_sources`，备份恢复时校验摘要与身份。
 
 价格按原始目录名称（忽略大小写和首尾空白）区分，不按去日期的 modelId 合并，避免不同快照版本丢价。
 上下文档位保存在目录和逐模型回退中，CLI、Web、重开数据库及离线导入共用逐请求选档。

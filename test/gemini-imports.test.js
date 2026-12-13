@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { collect, sourceRoots } from '../src/clients/gemini.js';
 import { createWebDataService } from '../src/webservice.js';
 import { createUsageDatabase } from '../src/database.js';
+import { collectAll } from '../src/collect.js';
 
 const request = {
   id: 'r1', type: 'gemini', model: 'gemini-2.5-pro', timestamp: '2026-08-29T00:00:00Z',
@@ -70,6 +71,30 @@ test('orphan Gemini history belongs to the earliest import, breaking ties by ses
     assert.equal(entries[0].directory, 'b-first-dir');
     assert.equal(entries[0].inputTokens + entries[0].outputTokens, 120);
   }
+});
+
+test('retained originals and their imported copies count once when the original log comes and goes', async t => {
+  const ctx = await fixture(t);
+  const [root] = sourceRoots(ctx);
+  await session(root, 'copy', marker(importTime), request);
+  const db = createUsageDatabase(ctx);
+  const service = createWebDataService({ offline: true }, { ...ctx, database: db });
+  try {
+    assert.equal((await service.refresh()).entries, 1);
+    const copyBackup = db.exportDatabase();
+    const original = await session(root, 'original', request);
+    assert.equal((await service.refresh()).entries, 1);
+    assert.equal(db.read().entries[0].sessionId, 'original');
+    await unlink(original);
+    assert.deepEqual((await collectAll({ offline: true }, ctx)).entries.map(e => e.sessionId), ['original']);
+    assert.equal((await service.refresh()).entries, 1);
+    assert.equal(db.importDatabase(copyBackup).duplicates, 1);
+    assert.equal(db.read().entries[0].sessionId, 'original');
+    await session(root, 'original', request);
+    await session(root, 'another', request);
+    assert.equal((await service.refresh()).entries, 2, 'independent original sessions stay distinct');
+    assert.equal(db.importDatabase(db.exportDatabase()).duplicates, 2);
+  } finally { service.close(); }
 });
 
 test('independent Gemini sessions and distinct usage sharing a message ID survive import matching', async t => {

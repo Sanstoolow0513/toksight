@@ -40,7 +40,11 @@ Web 查询 `period` 接受 `all`、`today`、`7d`、`30d`、`month`、`custom`�
 
 LiteLLM 长上下文估价逐请求选档；同一原始 ID 跨多个实际单价时，`pricing.modelRates` 同样增加 `variableRates: true`、返回 `source: null` 并省略四种单价。只含同一档位的过滤结果输出该档实际单价。模型原始 ID、展示归并和已有字段的单位保持不变，不给标准用量记录增加缓存时长或服务档位字段。
 
+`prune-history --json` 返回 `database`、`preview`、`matched`、`removed`、`totalTokens`。预览时 `removed` 为 0，`totalTokens` 按匹配的请求计算，推理 token 不重复相加。
+
 ### 网页报告字段
+
+`/api/data` 与 `/api/calendar` 中的 `snapshot.entries` 是已提交的去重后总请求数，包含保留历史和导入。`refreshedAt` 是最近一次用量提交时间。`historyEntries` 是不含导入标志的本机历史记录数，最近一次采集失败或有警告时，其中部分记录暂不可清理。`scans` 只列出启动时允许的客户端，每项包含 `client`、`attemptedAt`、`lastSuccessAt`、`status`（`ok`、`partial` 或 `failed`）与本次观察到的 `entries` 数量。仅导入或刚迁移、尚未刷新时可为空数组。
 
 `GET /api/calendar` 只接受可选的 `timezone`，省略时使用服务端时区。响应含 `daily`、`scopeRange`、`timezone`、`view.today`、`view.availableClients`、`snapshot`、`version`、`warnings` 和导出页脚所需的 `pricing.updates`、`pricing.unpricedModels`。它遵守启动时的 Agent 和日期限制，`scopeRange` 为该范围内的完整活动边界，`daily` 仅列截至所选时区今天有记录的日期，字段与同范围 `/api/data` 的 `daily` 一致。无记录时返回空数组和两个均为 `null` 的活动边界。
 

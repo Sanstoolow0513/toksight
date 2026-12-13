@@ -104,7 +104,7 @@ alibaba、zai、minimax、mistral、cohere、ai21。时间必须为带时区 ISO
 
 价格页确认后调用 POST /api/prices/reset；CLI reset-prices 支持 JSON 和离线使用，拒绝日期/客户端筛选。
 src/pricereset.js 清理 toksight 下载的价格缓存，保留用户配置。database.resetPrices() 在事务内清空
-model_prices、price_updates、price_history、web_setup，以及快照和导入的价格回退值。
+model_prices、price_updates、price_history、web_setup，以及快照和导入的价格回退值。v2 在同一事务中先清空 `usage_sources.price_id`，再删除 `import_prices` 中的记录。
 用量、导入、自报费用、来源选择和快照刷新时间保留；SQLite 文件仍用于存放用量。
 数据库失败回滚价格和引导状态；缓存删除先于事务，已删除缓存可在下次下载恢复。
 

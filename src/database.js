@@ -1,5 +1,5 @@
-// Project-owned SQLite snapshot. Agent files remain read-only; a refresh
-// replaces the normalized rows and their pricing provenance in one transaction.
+// Project-owned SQLite history. A scan reconciles the latest observations in
+// one transaction; an absent log is not a request to delete historical usage.
 
 import { mkdirSync } from 'node:fs';
 import os from 'node:os';
@@ -8,17 +8,18 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { computeCost, configDir } from './pricing.js';
 import { createPriceLookup, decodePriceRecord, encodePriceMetadata, priceModelKey, storedPriceFor } from './pricecatalog.js';
-import { mergeUsageRows } from './usageimports.js';
+import { reconcileUsage, usageRows } from './usageidentity.js';
+import { applyScan, eventWriter, readEventRows, storedIdentities, SCHEMA_VERSION } from './usageevents.js';
+import { installSchema } from './dbupgrade.js';
+import { clients } from './clients/index.js';
 import { parseXaiCsv } from './clients/xai.js';
 import { prepareXaiImport } from './xaiimport.js';
 import { exportDatabaseBytes, readDatabaseBackup } from './dbtransfer.js';
-import { PRICE_SOURCES, priceEnabled } from './priceselection.js';
+import { PRICE_SOURCES, priceEnabled, readPriceSources } from './priceselection.js';
 import { installLocalPriceDatabase } from './localpricedb.js';
 import { createHistoricalPriceLookup, historyPriceKey } from './pricehistory.js';
 import { bindProvider, readProviderBindings } from './providerbindings.js';
 import { groupPriceRecords } from './pricegroups.js';
-
-const SCHEMA_VERSION = 1;
 
 export function databasePath({ env = process.env, home = os.homedir() } = {}) {
   return path.join(configDir({ env, home }), 'usage.sqlite');
@@ -28,33 +29,15 @@ export function createUsageDatabase({ file, env, home } = {}) {
   const filename = file === ':memory:' ? file : path.resolve(file ?? databasePath({ env, home }));
   if (filename !== ':memory:') mkdirSync(path.dirname(filename), { recursive: true });
   const db = new DatabaseSync(filename);
+  let localPrices, migrationBackup;
   try {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000');
+    migrationBackup = installSchema(db, filename, installCatalog);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  function installCatalog() {
     db.exec(`
-      CREATE TABLE IF NOT EXISTS snapshot_meta (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        schema_version INTEGER NOT NULL,
-        refreshed_at TEXT NOT NULL,
-        entry_count INTEGER NOT NULL,
-        warnings_json TEXT NOT NULL,
-        pricing_sources_json TEXT NOT NULL,
-        pricing_config_dir TEXT NOT NULL,
-        model_prices_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS entries (
-        seq INTEGER PRIMARY KEY,
-        client TEXT NOT NULL,
-        timestamp INTEGER,
-        data_json TEXT NOT NULL,
-        reported_cost INTEGER NOT NULL CHECK (reported_cost IN (0, 1))
-      );
-      CREATE INDEX IF NOT EXISTS entries_client_timestamp ON entries (client, timestamp);
-      CREATE TABLE IF NOT EXISTS usage_imports (
-        fingerprint TEXT PRIMARY KEY,
-        data_json TEXT NOT NULL,
-        reported_cost INTEGER NOT NULL CHECK (reported_cost IN (0, 1)),
-        price_json TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS model_prices (
         id INTEGER PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -90,19 +73,12 @@ export function createUsageDatabase({ file, env, home } = {}) {
     // lookup, export or report reads them any more, so they only duplicated
     // rows; drop them once. User overrides and LiteLLM rows are kept.
     db.exec("DELETE FROM model_prices WHERE source NOT IN ('litellm', 'user')");
-  } catch (err) {
-    db.close();
-    throw err;
+    localPrices = installLocalPriceDatabase(db);
   }
 
-  const localPrices = installLocalPriceDatabase(db);
   const getMeta = db.prepare('SELECT * FROM snapshot_meta WHERE id = 1');
-  const getEntries = db.prepare('SELECT data_json, reported_cost FROM entries ORDER BY seq');
-  const getUsageImports = db.prepare('SELECT * FROM usage_imports ORDER BY rowid');
-  const hasUsageImport = db.prepare('SELECT 1 FROM usage_imports WHERE fingerprint = ?');
-  const putUsageImport = db.prepare(`INSERT INTO usage_imports (fingerprint, data_json, reported_cost, price_json)
-    VALUES (?, ?, ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET
-    data_json = excluded.data_json, reported_cost = excluded.reported_cost, price_json = excluded.price_json`);
+  const countEvents = db.prepare('SELECT COUNT(*) AS n FROM usage_events');
+  const hasUsageImport = db.prepare('SELECT 1 FROM usage_events WHERE fingerprint = ?');
   const getPrices = db.prepare(`SELECT scope, source, model_id AS modelId, name, provider, pool,
     input_usd_per_token AS input, cache_read_usd_per_token AS cacheRead,
     cache_write_usd_per_token AS cacheWrite, output_usd_per_token AS output,
@@ -118,7 +94,6 @@ export function createUsageDatabase({ file, env, home } = {}) {
   const putPriceUpdate = db.prepare(`INSERT INTO price_updates (source, fetched_at, checked_at, state, url) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(source) DO UPDATE SET fetched_at = excluded.fetched_at, checked_at = excluded.checked_at,
       state = excluded.state, url = excluded.url`);
-  const insertEntry = db.prepare('INSERT INTO entries (seq, client, timestamp, data_json, reported_cost) VALUES (?, ?, ?, ?, ?)');
   const putMeta = db.prepare(`
     INSERT INTO snapshot_meta (id, schema_version, refreshed_at, entry_count, warnings_json, pricing_sources_json, pricing_config_dir, model_prices_json)
     VALUES (1, ?, ?, ?, ?, ?, ?, ?)
@@ -192,15 +167,15 @@ export function createUsageDatabase({ file, env, home } = {}) {
     // Metadata and rows must come from the same committed version if another
     // toksight process refreshes while this one is loading the snapshot.
     db.exec('BEGIN');
-    let meta, rows, usageImports, catalogRows, updateRows, history, selectedSources;
+    let meta, rows, catalogRows, updateRows, history, selectedSources, scans;
     try {
       meta = getMeta.get();
-      rows = meta ? getEntries.all() : null;
-      usageImports = meta ? getUsageImports.all() : null;
+      rows = meta ? readEventRows(db) : null;
+      scans = db.prepare('SELECT client, attempted_at AS attemptedAt, last_success_at AS lastSuccessAt, status, entry_count AS entries FROM collection_runs ORDER BY client').all();
       catalogRows = meta ? getPrices.all() : null;
       updateRows = meta ? getPriceUpdates.all() : null;
-      selectedSources = localPrices.status().selectedSources;
-      history = meta ? localPrices.read().filter((row) => priceEnabled(JSON.parse(row.record_json), selectedSources)) : [];
+      selectedSources = readPriceSources(db);
+      history = meta ? localPrices.read() : [];
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -212,35 +187,31 @@ export function createUsageDatabase({ file, env, home } = {}) {
     }
     if (rows.length !== meta.entry_count) throw new Error('toksight database snapshot is incomplete');
     const prices = new Map(JSON.parse(meta.model_prices_json).filter(([key, rate]) => !key.startsWith('cursor\u0000') && priceEnabled(rate, selectedSources)));
-    for (const row of usageImports) {
-      const entry = JSON.parse(row.data_json);
-      if (entry.client === 'cursor') continue;
-      const rate = JSON.parse(row.price_json);
-      if (!prices.get(entry.model) && priceEnabled(rate, selectedSources)) prices.set(entry.model, rate);
-    }
+    const fallbacks = new WeakMap();
     const catalog = catalogRows.filter((row) => row.scope === 'default' && priceEnabled(row, selectedSources)).map(decodePriceRecord).map((row) => ({ ...row,
       cacheReadFallback: Boolean(row.cacheReadFallback), cacheWriteFallback: Boolean(row.cacheWriteFallback) }));
     const lookup = createHistoricalPriceLookup(history, catalog);
     const priceFor = (model, client, entry = null) => {
       // Imported and legacy models retain a fallback when the destination
       // has no current catalog rate for that model.
-      const fallback = prices.get(model);
+      const fallback = fallbacks.get(entry) ?? prices.get(model);
       return lookup(model, client, entry) ?? (priceEnabled(fallback, selectedSources) ? storedPriceFor(model, fallback, entry, client) : null);
     };
     const entries = [];
     const reportedCosts = new WeakSet();
-    const importWarnings = [];
-    const bindings = readProviderBindings({ env, home }, importWarnings);
-    for (const row of mergeUsageRows(rows, usageImports)) {
-      let entry = row.entry ?? JSON.parse(row.data_json);
-      if (entry.client === 'cursor') continue;
-      entry = bindProvider(entry, bindings);
+    const bindingWarnings = [];
+    const bindings = readProviderBindings({ env, home }, bindingWarnings);
+    for (const row of rows) {
+      const entry = bindProvider(row.entry, bindings);
+      const fallback = priceEnabled(row.price, selectedSources) ? row.price : null;
+      if (fallback) fallbacks.set(entry, fallback);
       if (!row.reported_cost) {
         const rate = priceFor(entry.model, entry.client, entry);
         if (rate && ['input', 'cacheRead', 'cacheWrite', 'output'].every((part) => Number.isFinite(rate[part]))) {
-          entry = { ...entry, costUsd: computeCost({ ...entry, costUsd: null }, rate) };
+          entry.costUsd = null;
+          entry.costUsd = computeCost(entry, rate);
         } else if (!rate) {
-          entry = { ...entry, costUsd: null };
+          entry.costUsd = null;
         }
       }
       entries.push(entry);
@@ -249,7 +220,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
     cached = {
       entries,
       reportedCosts,
-      warnings: [...JSON.parse(meta.warnings_json), ...importWarnings],
+      warnings: [...JSON.parse(meta.warnings_json), ...bindingWarnings],
       pricing: {
         sources: { ...Object.fromEntries(Object.entries(JSON.parse(meta.pricing_sources_json)).filter(([source]) => (PRICE_SOURCES.includes(source) || source === 'user'))),
           ...Object.fromEntries(updateRows.filter((row) => priceEnabled(row, selectedSources)).map((row) => [row.source, row.state])),
@@ -260,34 +231,45 @@ export function createUsageDatabase({ file, env, home } = {}) {
         updates: Object.fromEntries(updateRows.filter((row) => priceEnabled(row, selectedSources)).map((row) => [row.source, { fetchedAt: row.fetched_at, checkedAt: row.checked_at, state: row.state, url: row.url }])),
       },
       refreshedAt: meta.refreshed_at,
+      scans,
+      historyEntries: rows.filter((r) => r.local_state === 'history' && !r.import_kind).length,
     };
     cachedVersion = version;
     return cached;
   }
 
   function replace(raw, refreshedAt = new Date().toISOString()) {
-    // xAI is import-only. Keep its rows in usage_imports, not a second,
-    // repriced copy of every billing event in the file-scan snapshot.
-    const scanned = raw.entries.filter((entry) => entry.client !== 'cursor' && entry.client !== 'xai');
+    // Only actual local observations count as scanned. Re-reading an import
+    // or an archived event must never make it look like a live log.
+    const scans = raw.scans ?? Object.keys(clients).filter((id) => id !== 'xai').map((id) =>
+      ({ id, status: 'ok', warnings: [], entries: raw.entries.filter((e) => e.client === id) }));
+    if (raw.scans && scans.some(s => !Object.hasOwn(clients, s.id) || s.id === 'xai' || s.entries.some(e => e.client !== s.id))) {
+      throw new Error('usage does not belong to the scanned client');
+    }
+    const scanned = raw.scans ? scans.flatMap((s) => s.entries) :
+      raw.entries.filter((e) => e.client !== 'cursor' && e.client !== 'xai');
+    const events = usageRows(scanned.map((entry) => ({ entry,
+      reported_cost: entry.costUsd != null && (raw.scans || raw.reportedCosts?.has(entry)) ? 1 : 0 })));
     const sources = Object.fromEntries(Object.entries(raw.pricing.sources).filter(([source]) => PRICE_SOURCES.includes(source) || source === 'user'));
-    const prices = new Map();
+    const observedPrices = new Map();
     for (const entry of scanned) {
-      if (prices.has(entry.model)) continue;
+      if (observedPrices.has(entry.model)) continue;
       const rate = raw.pricing.priceFor(entry.model, entry.client);
-      prices.set(entry.model, priceEnabled(rate, PRICE_SOURCES) ? rate : null);
+      observedPrices.set(entry.model, priceEnabled(rate, PRICE_SOURCES) ? rate : null);
     }
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec('DELETE FROM entries');
-      scanned.forEach((entry, i) => {
-        insertEntry.run(i, entry.client, entry.timestamp, JSON.stringify(entry), raw.reportedCosts?.has(entry) ? 1 : 0);
-      });
+      applyScan(db, events, scans, refreshedAt);
+      // Keep the last available estimate for retained history, including
+      // a model that no longer appears anywhere in the active log files.
+      const prices = new Map(JSON.parse(getMeta.get()?.model_prices_json ?? '[]'));
+      for (const [model, rate] of observedPrices) if (rate) prices.set(model, rate);
       if (raw.pricing.records) {
         const availableSources = [...new Set(['user', ...raw.pricing.records.map((record) => record.source)])];
         writeCatalog(raw.pricing.records, raw.pricing.sourceDetails, refreshedAt, availableSources);
       }
       putMeta.run(
-        SCHEMA_VERSION, refreshedAt, scanned.length,
+        SCHEMA_VERSION, refreshedAt, countEvents.get().n,
         JSON.stringify(raw.warnings), JSON.stringify(sources),
         raw.pricing.configDir, JSON.stringify([...prices]),
       );
@@ -309,12 +291,13 @@ export function createUsageDatabase({ file, env, home } = {}) {
         selected, priceFor, hasImport: (key) => hasUsageImport.get(key),
       });
       if (!preview && pending.size) {
-        for (const [key, entry] of pending) putUsageImport.run(key, JSON.stringify(entry), 0, 'null');
+        const write = eventWriter(db);
+        for (const [fingerprint, entry] of pending) write({ entry, fingerprint, reported_cost: 0, import_kind: 'xai' });
         const importedAt = new Date().toISOString();
         if (getMeta.get()) {
-          db.prepare('UPDATE snapshot_meta SET refreshed_at = ? WHERE id = 1').run(importedAt);
+          db.prepare('UPDATE snapshot_meta SET refreshed_at = ?, entry_count = ? WHERE id = 1').run(importedAt, countEvents.get().n);
         } else {
-          putMeta.run(SCHEMA_VERSION, importedAt, 0, '[]', '{}', path.dirname(filename), '[]');
+          putMeta.run(SCHEMA_VERSION, importedAt, countEvents.get().n, '[]', '{}', path.dirname(filename), '[]');
         }
       }
       db.exec('COMMIT');
@@ -326,26 +309,26 @@ export function createUsageDatabase({ file, env, home } = {}) {
     }
   }
 
-  function importDatabase(bytes, importedAt = new Date().toISOString()) {
-    const backup = readDatabaseBackup(bytes); // Validate completely before writing.
+  function importValidatedBackup(backup, importedAt = new Date().toISOString()) {
     let imported = 0, duplicates = 0, updated = 0, latestAt = null;
     const backupPrices = new Map(backup.prices);
     const backupLookup = createPriceLookup(backup.catalog);
     db.exec('BEGIN IMMEDIATE');
     try {
       localPrices.import(backup.history ?? []);
-      const current = new Map(mergeUsageRows(getEntries.all(), getUsageImports.all()).map((r) => [r.fingerprint, r]));
-      for (const row of backup.rows) {
-        const previous = current.get(row.fingerprint);
-        const useIncoming = !previous || (row.reported_cost && !previous.reported_cost);
+      const write = eventWriter(db);
+      const importedClients = [...new Set(backup.rows.map(row => row.entry.client))];
+      const { matches } = reconcileUsage(storedIdentities(db, importedClients), backup.rows);
+      for (const { row, prior: previous, fingerprint } of matches) {
         if (!previous) imported++;
-        else if (useIncoming) updated++;
+        else if (row.reported_cost && !previous.reported_cost) updated++;
         else duplicates++;
-        const selected = useIncoming ? row : previous;
-        const entry = selected.entry ?? JSON.parse(selected.data_json);
-        // Even rows already present locally become durable imported history.
-        const rate = backupLookup(entry.model, entry.client) ?? backupPrices.get(entry.model) ?? row.price ?? null;
-        putUsageImport.run(row.fingerprint, JSON.stringify(entry), selected.reported_cost, selected.price_json ?? JSON.stringify(rate));
+        const { entry } = row;
+        const rate = entry.client === 'xai' ? null :
+          row.price ?? backupLookup(entry.model, entry.client, entry) ?? backupPrices.get(entry.model) ?? null;
+        // An imported backup is not evidence that its logs exist on this device.
+        write({ ...row, fingerprint, local_state: null, import_kind: entry.client === 'xai' ? 'xai' : 'backup',
+          price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous, true);
         if (row.entry.timestamp != null) latestAt = Math.max(latestAt ?? row.entry.timestamp, row.entry.timestamp);
       }
       // Existing rates win conflicts; missing first-party rates travel with
@@ -362,22 +345,13 @@ export function createUsageDatabase({ file, env, home } = {}) {
         if (!existingUpdates.has(row.source)) putPriceUpdate.run(row.source, row.fetched_at, row.checked_at, row.state, row.url);
       }
       const previous = getMeta.get();
-      const prices = new Map([...backup.prices, ...(previous ? JSON.parse(previous.model_prices_json) : [])]
-        .filter(([key, rate]) => !key.startsWith('cursor\u0000') && priceEnabled(rate, PRICE_SOURCES)));
-      // Keep a per-model fallback even if an offline pricing check has no
-      // downloaded catalog on the destination machine.
-      for (const row of backup.rows) {
-        const key = row.entry.model;
-        if (!prices.get(key)) {
-          const rate = backupLookup(row.entry.model, row.entry.client) ?? row.price ?? null;
-          if (priceEnabled(rate, PRICE_SOURCES)) prices.set(key, rate);
-        }
-      }
-      putMeta.run(SCHEMA_VERSION, importedAt, getEntries.all().length,
+      // Backup fallback rates are attached to their events above. Promoting
+      // them to global rates could reprice unrelated clients and sessions.
+      putMeta.run(SCHEMA_VERSION, importedAt, countEvents.get().n,
         JSON.stringify([...new Set([...JSON.parse(backup.meta.warnings_json), ...(previous ? JSON.parse(previous.warnings_json) : [])])]),
         JSON.stringify(Object.fromEntries(Object.entries({ ...JSON.parse(backup.meta.pricing_sources_json), ...(previous ? JSON.parse(previous.pricing_sources_json) : {}) })
           .filter(([source]) => PRICE_SOURCES.includes(source) || source === 'user'))),
-        previous?.pricing_config_dir ?? path.dirname(filename), JSON.stringify([...prices]));
+        previous?.pricing_config_dir ?? path.dirname(filename), previous?.model_prices_json ?? '[]');
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -389,6 +363,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
 
   return {
     file: filename,
+    migrationBackup,
     read,
     replace,
     resetPrices() {
@@ -400,7 +375,8 @@ export function createUsageDatabase({ file, env, home } = {}) {
           DELETE FROM price_history;
           DELETE FROM web_setup;
           UPDATE snapshot_meta SET model_prices_json = '[]', pricing_sources_json = '{}';
-          UPDATE usage_imports SET price_json = 'null';
+          UPDATE usage_sources SET price_id = NULL WHERE price_id IS NOT NULL;
+          DELETE FROM import_prices;
         `);
         db.exec('COMMIT');
       } catch (err) {
@@ -446,7 +422,8 @@ export function createUsageDatabase({ file, env, home } = {}) {
       if (!read()) throw new Error('No usage snapshot; run toksight refresh first');
       return exportDatabaseBytes(db);
     },
-    importDatabase,
+    importDatabase: (bytes, at) => importValidatedBackup(readDatabaseBackup(bytes), at),
+    importValidatedBackup,
     importXai,
     updatePriceCatalog({ records, sourceDetails, sources }, updatedAt = new Date().toISOString()) {
       db.exec('BEGIN IMMEDIATE');

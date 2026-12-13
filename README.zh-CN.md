@@ -44,6 +44,14 @@ npx toksight web --open
 
 参考费用按当前模型价格库计算，不使用 CSV 中的账单金额。`grok-bot-default` 参考 Claude Opus 5.5 的价格；Grok Build 缺少模型名时参考 `grok-build-latest`。没有匹配单价的记录仍统计 token。导入不会保留原始 CSV、账号或邮箱。
 
+## 本机用量历史
+
+点击**刷新**或运行 `toksight refresh` 保存新用量。即使 Agent 清理了原始日志，已保存的请求仍会计入报告。普通命令行报告会合并当前日志和已保存的历史，不写入用量数据库。
+
+运行 `toksight prune-history` 可预览上次成功采集时已找不到原始日志的本机记录。可以用 `--client`、`--since` 和 `--until` 限定范围，核对后在同一命令末尾加 `--confirm` 才会删除。当前记录、CSV 和备份导入的记录，以及最近一次采集不完整的客户端都不会被清理。此操作不修改 Agent 文件。
+
+首次以可写方式打开 v1 数据库时，toksight 会先在 `usage.sqlite` 所在目录的 `backups/before-v2-*.sqlite` 保存独立副本，再迁移到 v2。v2 可导入两种版本的备份，旧版不能读取 v2。如需回到旧版，请保留迁移前的副本。
+
 ## 使用指南
 
 - **查看用量**：[命令行查询与筛选][cli] · [会话记录位置][agents] · [网页报告与图片导出][web]

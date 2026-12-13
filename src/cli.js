@@ -15,7 +15,7 @@ import { createWebDataService } from './webservice.js';
 import { createUsageDatabase } from './database.js';
 import { resetPriceDatabase } from './pricereset.js';
 import { parseArgs } from './args.js';
-import { runDatabaseTransfer } from './dbcommand.js';
+import { pruneHistory, runDatabaseTransfer } from './dbcommand.js';
 import { printEmpty, printWarnings, renderCommand, renderJson } from './render.js';
 
 const require = createRequire(import.meta.url);
@@ -33,7 +33,8 @@ Commands
   models        Usage grouped by model
   sessions      Top sessions by cost
   web           Launch the local dashboard (token usage & cost report)
-  refresh       Rebuild the local SQLite usage database
+  refresh       Scan local logs and retain previously collected usage
+  prune-history Preview saved usage no longer in local logs; add --confirm to delete it
   reset-prices  Clear saved prices and history; reopen Web to rebuild the price database
   export-db <file>  Export the complete committed database to a new SQLite file
   import-db <file>  Merge a toksight SQLite backup, deduplicating usage
@@ -42,6 +43,7 @@ Commands
 
 Options
   --client <a,b>   Only include these clients (${Object.keys(clients).join(', ')})
+  --confirm        Apply prune-history; never removes current or imported usage
   --since <date>   Only include entries on/after a local date (YYYY-MM-DD)
   --until <date>   Only include entries on/before a local date (YYYY-MM-DD)
   --today          Shortcut for today only
@@ -131,6 +133,13 @@ export async function main(argv = process.argv.slice(2)) {
   });
 
   try {
+    if (opts.command === 'prune-history') {
+      const result = pruneHistory(opts);
+      if (opts.json) console.log(JSON.stringify(result));
+      else if (result.preview) console.log(`Would remove ${result.matched} historical requests (${result.totalTokens} tokens). Add --confirm to apply.`);
+      else console.log(`Removed ${result.removed} historical requests (${result.totalTokens} tokens).`);
+      return 0;
+    }
     if (opts.command === 'export-db' || opts.command === 'import-db') {
       const result = await runDatabaseTransfer(opts);
       if (opts.json) console.log(JSON.stringify(result));
@@ -166,7 +175,7 @@ export async function main(argv = process.argv.slice(2)) {
       return 0;
     }
 
-    const ctx = { opts, ...(await collectAll(opts)) };
+    const ctx = { opts, ...(await collectAll(opts, { reportOnly: opts.command !== 'env' })) };
 
     if (opts.json) {
       renderJson(ctx);

@@ -18,7 +18,7 @@
 | 模块职责、数据流、命令入口 | [架构](architecture.md) | `src/cli.js`、`src/collect.js`、`src/webservice.js` |
 | 新增 Agent、解析器口径、容错与去重 | [采集器](collectors.md) | `src/clients/`、`src/fsutils.js` |
 | 标准记录、日期、聚合、CLI JSON 与 Web 数据字段 | [数据契约](data-contract.md) | `src/payload.js`、`src/aggregate.js`、`src/webdata.js` |
-| SQLite 快照、导入/导出、价格来源 | [存储与定价](storage-pricing.md) | `src/database.js`、`src/dbtransfer.js`、`src/pricing.js` |
+| SQLite 历史保留、升级、备份与定价 | [存储与定价](storage-pricing.md) | `src/database.js`、`src/usageevents.js`、`src/dbupgrade.js`、`src/dbtransfer.js` |
 | 首次建库、公开价格下载、定时更新、观察历史与提供商绑定 | [本机价格库](local-pricing.md) | `src/pricing.js`、`src/firstparty.js`、`src/pricehistory.js`、`src/localpricedb.js` |
 | HTTP 路由与安全边界、报告页、单日展开 | [Web 报告](web-report.md) | `src/webserver.js`、`frontend/` |
 | 手动备份到私有 GitHub 仓库、合并恢复、令牌存放与错误 | [GitHub 备份](github-backup.md) | `src/ghsync.js`、`frontend/components/GitHubBackup.jsx` |
