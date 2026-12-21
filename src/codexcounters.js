@@ -14,6 +14,24 @@ const size = e => e.inputTokens + e.cacheReadTokens + e.outputTokens;
 const counterSize = values => values[0] + values[2];
 export const addCounters = (a, b) => a.map((n, i) => n + b[i]);
 
+// A baseline inferred from increments can contradict a later measured
+// total. Never use a clamped or impossible difference to narrow a charge.
+function measuredDelta(total, baseline) {
+  const delta = subtract(total, baseline.total);
+  if (baseline.anchor && (!validTotal(delta) || delta[1] > delta[0] || delta[3] > delta[2])) return null;
+  return tokenFields(delta);
+}
+
+// Only a confirmed duplicate at this exact starting counter can undo
+// a deduction. Other gaps may be filled in the same scan, so this is an
+// upper bound, also limited by the observed increase in each counter.
+function recoveryLimit({ entry, codex }, combined) {
+  const { anchor, total } = codex;
+  if (!anchor || !combined || anchor.time !== combined.entry.timestamp ||
+      compareCounters(anchor.total, combined.codex.total) !== 0) return null;
+  return addCounters(vector(entry), vector(combined.entry)).map((n, i) => Math.min(n, total[i] - anchor.total[i]));
+}
+
 // For an equal timestamp and total, account for an explicit request
 // before its cumulative-only repetition, independent of file order.
 export function compareCounters(a, b, explicitA = false, explicitB = false) {
@@ -92,12 +110,12 @@ export function validCounters(entry, checkpoint) {
 // Last-only observations advance the preceding counter. If its file has
 // already gone, recover the old baseline from the saved delta. Increments
 // at or before that baseline are already accounted for.
-function baselineFor({ entry, codex }, previous, increments) {
+function baselineFor({ entry, codex }, previous, increments, restored) {
   let total = previous?.row.codex.total, anchor;
   for (const increment of increments) {
     const time = increment.row.entry.timestamp;
     if (codex.from != null && time > codex.from && (!previous || previous.row.entry.timestamp <= codex.from)) {
-      const delta = vector(entry);
+      const delta = restored ?? vector(entry);
       const saved = subtract(codex.total, delta);
       if (!total || previous.row.entry.timestamp < codex.from || compareCounters(saved, total) > 0) {
         total = saved;
@@ -405,18 +423,13 @@ export function reconcileCounters(matches, stored, used, importing) {
       const { row } = item;
       const observation = item.observation ?? row;
       const { entry, codex } = row;
-      const baseline = codex.from !== undefined ? baselineFor(row, anchor, increments) : null;
+      const restored = recoveryLimit(row, combined);
+      const baseline = codex.from !== undefined ? baselineFor(row, anchor, increments, restored) : null;
       const time = baseline?.previous?.row.entry.timestamp;
       let repeated = false;
       if (time != null && (codex.from == null || time >= codex.from)) {
-        const tokens = tokenFields(codex.total, baseline.total);
-        // An ambiguous increment can have been deducted a second time
-        // from the next delta. Reverse only the newly confirmed overlap,
-        // never a missing or pruned predecessor.
-        const restore = tokens && codex.anchor && combined && codex.anchor.time === combined.entry.timestamp &&
-          compareCounters(codex.anchor.total, combined.codex.total) === 0 &&
-          compareCounters(vector(tokens), addCounters(vector(entry), vector(combined.entry))) === 0;
-        if (tokens && (codex.from === null || size(tokens) < size(entry) || restore)) {
+        const tokens = measuredDelta(codex.total, baseline);
+        if (tokens && (codex.from === null || size(tokens) < size(entry) || (restored && covers(restored, vector(tokens))))) {
           const corrected = { ...entry, ...tokens };
           const next = { total: codex.total, from: time };
           if (codex.backupStart) next.backupStart = codex.backupStart;

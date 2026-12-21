@@ -844,6 +844,66 @@ test('confirming the order of tied Codex requests undoes any extra subtraction f
   }
 });
 
+test('a tied Codex correction respects input, cache, output and reasoning independently', async t => {
+  const usage = ([input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens]) =>
+    ({ input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens });
+  const frame = (i, total, last) => ({
+    ...counter(i), info: {
+      ...(total && { total_token_usage: usage(total) }),
+      ...(last && { last_token_usage: usage(last) }),
+    },
+  });
+  const a = frame(0, [10, 2, 3, 1], [10, 2, 3, 1]);
+  const b = frame(1, null, [20, 10, 5, 3]), repeat = frame(1, [30, 12, 8, 4]);
+  for (const [total, tail] of [
+    [[80, 12, 9, 4], [50, 0, 1, 0]], // output and cache smaller than the repeated request
+    [[70, 42, 12, 5], [10, 30, 4, 1]],
+    [[65, 40, 18, 9], [7, 28, 10, 5]], // an extra deduction would leave cache > input
+    [[85, 25, 15, 10], [42, 13, 7, 6]], // or reasoning > output
+  ]) {
+    const end = frame(2, total);
+    const { write, db, web, check, cli } = fixture(t);
+    write(segment(0), meta, turn, b);
+    await web.refresh();
+    write(segment(0), meta, turn, a, repeat, end);
+    await web.refresh();
+    const partial = db.exportDatabase();
+    write(segment(0), meta, turn, a, b, repeat, end);
+    const verify = entries => {
+      const e = entries.find(e => e.timestamp === Date.parse(end.timestamp));
+      assert.deepEqual([e.inputTokens, e.cacheReadTokens, e.outputTokens, e.reasoningTokens], tail);
+      assert.equal(summarize(entries).totalTokens, total[0] + total[2]);
+    };
+    assert.equal((await cli({ since: Date.parse(end.timestamp) }))[0].outputTokens, tail[2]);
+    await check(verify);
+    await check(verify);
+    const full = db.exportDatabase();
+    for (const [one, two] of [[partial, full], [full, partial]]) {
+      const target = fixture(t);
+      target.db.importDatabase(one);
+      target.db.importDatabase(two);
+      verify(target.db.read().entries);
+      assert.equal(target.db.importDatabase(partial).duplicates, 4);
+      verify(target.db.read().entries);
+    }
+  }
+  // Resolving the duplicate and discovering another increment can happen
+  // in one scan. Only the part not explained by that increment returns.
+  const c = frame(2, null, [40, 30, 4, 1]), late = frame(3, null, [8, 7, 1, 0]);
+  const end = frame(4, [114, 71, 17, 8]);
+  const { write, web, check } = fixture(t);
+  write(segment(0), meta, turn, b);
+  await web.refresh();
+  write(segment(0), meta, turn, a, repeat, c, end);
+  await web.refresh();
+  write(segment(0), meta, turn, a, b, repeat, c, late, end);
+  await check(entries => {
+    const tail = entries.find(e => e.timestamp === Date.parse(end.timestamp));
+    assert.deepEqual([tail.inputTokens, tail.cacheReadTokens, tail.outputTokens, tail.reasoningTokens], [14, 22, 4, 3]);
+    assert.equal(summarize(entries).totalTokens, 131);
+  });
+});
+
 test('a headerless request replacing a Codex difference keeps its billing channel and known model', async t => {
   const a = counter(0, 10, 10), c = counter(1, null, 30), d = counter(1, 40);
   const id = '12345678-abcd-1234-abcd-123456789abc';
