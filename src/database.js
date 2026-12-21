@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { computeCost, configDir } from './pricing.js';
 import { createPriceLookup, decodePriceRecord, encodePriceMetadata, priceModelKey, storedPriceFor } from './pricecatalog.js';
 import { usageRows } from './usageidentity.js';
-import { applyScan, eventWriter, readEventRows, reconcileEvents, SCHEMA_VERSION } from './usageevents.js';
+import { applyScan, eventWriter, readEventRows, reconcileEvents, removeUnusedContext, SCHEMA_VERSION } from './usageevents.js';
 import { installSchema } from './dbupgrade.js';
 import { clients } from './clients/index.js';
 import { parseXaiCsv } from './clients/xai.js';
@@ -331,6 +331,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
           price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous, keepExisting);
         if (row.entry.timestamp != null) latestAt = Math.max(latestAt ?? row.entry.timestamp, row.entry.timestamp);
       }
+      if (updated) removeUnusedContext(db);
       // Existing rates win conflicts; missing first-party rates travel with
       // the backup. No agent configuration or local overrides are written.
       const priceKey = (row) => JSON.stringify([row.scope, priceModelKey(row.name)]);

@@ -4,6 +4,7 @@ import { walkFiles, readJson, pathExists } from '../fsutils.js';
 import { openSqliteReadOnly } from './sqlite.js';
 import { identifyUsage } from '../usageidentity.js';
 import { sqliteRows } from '../sqliterows.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'opencode';
 export const label = 'OpenCode';
@@ -100,14 +101,15 @@ function dbEntry(row, current, onInvalid) {
     onInvalid?.();
     return null;
   }
-  if (!data?.tokens || (!current && data.role !== 'assistant')) return null;
+  if (!usageObject(data, onInvalid) || (!current && data.role !== 'assistant')) return null;
   const tokens = data.tokens;
+  if (!usageObject(tokens, onInvalid) || (tokens.cache != null && !usageObject(tokens.cache, onInvalid))) return null;
   const input = tokens.input ?? 0;
   const output = tokens.output ?? 0;
   const cacheRead = tokens.cache?.read ?? 0;
   const cacheWrite = tokens.cache?.write ?? 0;
   const reasoning = tokens.reasoning ?? 0;
-  if (![input, output, cacheRead, cacheWrite, reasoning].every(n => Number.isSafeInteger(n) && n >= 0)) {
+  if (!validTokenCounts(input, output, cacheRead, cacheWrite, reasoning)) {
     onInvalid?.();
     return null;
   }
@@ -149,13 +151,18 @@ async function collectFromJson(root, warnings, onInvalid) {
       onInvalid?.();
       continue;
     }
-    if (!o || o.role !== 'assistant') continue;
-    const tokens = o.tokens || {};
-    const cache = tokens.cache || {};
+    if (!usageObject(o, onInvalid) || o.role !== 'assistant' || !usageObject(o.tokens, onInvalid)) continue;
+    const tokens = o.tokens;
+    const cache = tokens.cache ?? {};
+    if (!usageObject(cache, onInvalid)) continue;
     const input = tokens.input ?? 0;
     const output = tokens.output ?? 0;
     const cacheRead = cache.read ?? 0;
     const cacheWrite = cache.write ?? 0;
+    if (!validTokenCounts(input, output, cacheRead, cacheWrite, tokens.reasoning ?? 0)) {
+      onInvalid?.();
+      continue;
+    }
     if (!input && !output && !cacheRead && !cacheWrite) continue;
 
     entries.push(identifyUsage({

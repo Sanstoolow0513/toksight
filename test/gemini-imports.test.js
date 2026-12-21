@@ -108,6 +108,36 @@ test('independent Gemini sessions and distinct usage sharing a message ID surviv
   assert.deepEqual((await collect(ctx)).entries.map(e => e.sessionId).sort(), ['different', 'one', 'two']);
 });
 
+test('a restored Gemini copy yields to its original once, not to every independent session', async t => {
+  async function backup(id, ...rows) {
+    const ctx = await fixture(t);
+    const [root] = sourceRoots(ctx);
+    await session(root, id, ...rows);
+    const db = createUsageDatabase(ctx);
+    const service = createWebDataService({ offline: true }, { ...ctx, database: db });
+    try {
+      await service.refresh();
+      return db.exportDatabase();
+    } finally { service.close(); }
+  }
+  const copy = await backup('copy', marker(importTime), request);
+  const original = await backup('original', request);
+  const independent = await backup('independent', request);
+  for (const [a, b] of [[copy, original], [original, copy]]) {
+    const db = createUsageDatabase({ file: ':memory:' });
+    try {
+      db.importDatabase(a);
+      db.importDatabase(b);
+      assert.equal(db.read().entries[0].sessionId, 'original');
+      assert.equal(db.read().entries[0].directory, 'original-dir');
+      assert.equal(db.importDatabase(independent).imported, 1);
+      for (const file of [copy, original, independent]) assert.equal(db.importDatabase(file).duplicates, 1);
+      assert.deepEqual(db.read().entries.map(e => e.sessionId), ['original', 'independent']);
+      assert.equal(db.importDatabase(db.exportDatabase()).duplicates, 2);
+    } finally { db.close(); }
+  }
+});
+
 test('macOS finds Seatbelt sessions and counts a mirrored session once', async t => {
   const { home } = await fixture(t);
   const base = path.join(home, 'override');

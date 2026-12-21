@@ -91,10 +91,10 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
           const key = sourceKey(entry);
           if (key) filters.sourceKeys.push(key);
           const from = codexCounters(entry)?.from;
-          if (opts.since != null && (from === null || from < opts.since)) earlier.add(entry.sessionId);
+          if (filters.since != null && from !== undefined) earlier.add(entry.sessionId);
         }
       }
-      filters.codexSessions = [...earlier];
+      if (!opts.clients || opts.clients.includes('codex')) filters.codexSessions = [...earlier];
     }
     for (const row of readStoredUsage(databasePath({ env, home }), warnings, filters)) {
       if (!stored.has(row.entry.client)) stored.set(row.entry.client, []);

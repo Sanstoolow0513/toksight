@@ -2,7 +2,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl } from '../fsutils.js';
 import { identifyReplay } from '../usageidentity.js';
-import { counters, rememberCounters, tokenFields } from '../codexcounters.js';
+import { addCounters, compareCounters, counters, rememberCounters, tokenFields } from '../codexcounters.js';
+import { usageObject } from './fields.js';
 
 export const id = 'codex';
 export const label = 'Codex CLI';
@@ -39,12 +40,13 @@ async function readRollout(file, onInvalid) {
     } else if (type === 'turn_context') {
       if (payload?.model) model = payload.model;
     } else if (type === 'token_count') {
-      const info = payload?.info || o.info;
-      const total = info?.total_token_usage;
-      const last = info?.last_token_usage;
-      if (!total && !last) return;
+      const info = payload?.info ?? o.info;
+      if (!usageObject(info, onInvalid)) return;
+      const total = info.total_token_usage;
+      const last = info.last_token_usage;
+      if (total == null && last == null) return;
       const cumulative = counters(total), current = counters(last);
-      if ((total && !cumulative) || (last && !current)) {
+      if ((total != null && !cumulative) || (last != null && !current)) {
         onInvalid?.();
         return;
       }
@@ -88,7 +90,8 @@ function mergeSegments(segments) {
       }
     }
   }
-  return events.sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity));
+  return events.sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity) ||
+    compareCounters(a.cumulative, b.cumulative));
 }
 
 function appendUsage(entries, sessionId, events, includeBaselines) {
@@ -97,6 +100,7 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
     const { time, model, directory, providerId, total, last, cumulative, current } = event;
     const baseline = previous;
     if (cumulative) previous = event;
+    else if (baseline) previous = { time, cumulative: addCounters(baseline.cumulative, current) };
     // A segment may start with a cumulative-only snapshot. Only history
     // reconciliation can tell whether its predecessor is already saved.
     const pending = !current && !baseline;

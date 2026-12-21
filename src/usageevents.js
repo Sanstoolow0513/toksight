@@ -82,12 +82,17 @@ function reportScope(filters) {
     parts.push('SELECT event_id FROM usage_sources WHERE source_key IN (SELECT value FROM json_each(?))');
     args.push(JSON.stringify(filters.sourceKeys));
   }
-  // A cumulative delta can straddle the start of the report. Pull in the
-  // predecessor checkpoints for just those threads, then filter after merging.
-  if (filters.codexSessions?.length) {
+  // An in-range cumulative delta (live or archived) can depend on several
+  // earlier last-only increments. Only expand threads with such a delta.
+  if (filters.since != null && filters.codexSessions) {
     parts.push(`SELECT e.id FROM usage_events e JOIN usage_sessions t ON t.id = e.session_ref
-      WHERE e.client = 'codex' AND e.timestamp < ? AND t.session_id IN (SELECT value FROM json_each(?))`);
-    args.push(filters.since, JSON.stringify(filters.codexSessions));
+      WHERE e.client = 'codex' AND e.timestamp < ? AND t.session_id IN (
+        SELECT value FROM json_each(?)
+        UNION ALL
+        SELECT t.session_id FROM usage_events e JOIN usage_sessions t ON t.id = e.session_ref
+        WHERE e.client = 'codex' AND ${selection.where} AND json_type(e.extra_json, '$.codexCounters.from') = 'integer'
+      )`);
+    args.push(filters.since, JSON.stringify(filters.codexSessions), ...selection.args);
   }
   return { where: 'e.id IN (' + parts.join(' UNION ALL ') + ')', args };
 }
@@ -221,6 +226,10 @@ export function applyScan(db, rows, scans, at) {
   for (const scan of scans) {
     putRun.run(scan.id, at, scan.status === 'ok' ? at : null, scan.status, observed.get(scan.id) ?? 0, JSON.stringify(scan.warnings));
   }
+  removeUnusedContext(db);
+}
+
+export function removeUnusedContext(db) {
   db.exec('DELETE FROM usage_sessions WHERE id NOT IN (SELECT session_ref FROM usage_events WHERE session_ref IS NOT NULL)');
   db.exec('DELETE FROM import_prices WHERE id NOT IN (SELECT price_id FROM usage_sources WHERE price_id IS NOT NULL)');
 }

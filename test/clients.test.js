@@ -35,6 +35,29 @@ test('skipped malformed input marks only the affected scans partial, without exp
   assert.doesNotMatch(warnings.join(' '), /private_log_text/);
 });
 
+test('wrong usage shapes and non-numeric counters cannot pass as a complete, empty scan', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'toksight-invalid-usage-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const files = {
+    '.claude/projects/test/sample.jsonl': { type: 'assistant', message: { usage: 'damaged' } },
+    '.codex/sessions/test.jsonl': { type: 'token_count', info: { last_token_usage: false } },
+    '.kimi-code/sessions/w/s/agents/main/wire.jsonl': { type: 'usage.record', usage: [] },
+    '.local/share/opencode/storage/message/m.json': { role: 'assistant', tokens: { cache: 'bad' } },
+    '.zcode/cli/rollout/test.jsonl': { type: 'model_io', response: { usage: { inputTokens: '10' } } },
+    '.gemini/tmp/p/chats/session-test.jsonl': { type: 'gemini', id: 'm', tokens: 'not an object' },
+    '.gemini/antigravity-cli/brain/s/.system_generated/logs/transcript.jsonl': { input_tokens: 5, step_index: 'bad' },
+  };
+  for (const [name, record] of Object.entries(files)) {
+    const file = path.join(home, name);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify(record));
+  }
+  const { scans, entries } = await collectAll({ offline: true }, { env: {}, home, forSnapshot: true });
+  assert.equal(scans.length, Object.keys(files).length);
+  for (const scan of scans) assert.equal(scan.status, 'partial', scan.id);
+  assert.deepEqual(entries, []);
+});
+
 test('xAI unified usage is an import-only client with two token vocabularies and no account fields', async () => {
   const ctx = { env: {}, home: path.join(fixtures, 'xai') };
   assert.deepEqual(xai.sourceRoots(ctx), []);

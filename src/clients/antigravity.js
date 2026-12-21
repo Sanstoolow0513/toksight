@@ -2,6 +2,7 @@ import os from 'node:os';
 import { identifyUsage } from '../usageidentity.js';
 import path from 'node:path';
 import { listDirectory, readJsonl, walkFiles } from '../fsutils.js';
+import { validTokenCounts } from './fields.js';
 
 export const id = 'antigravity';
 export const label = 'Antigravity CLI';
@@ -12,9 +13,10 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 }
 
 function usageEntry(row, sessionId, onInvalid) {
-  if (!Number.isSafeInteger(row?.step_index) || row.step_index < 0) return null;
+  if (!row) return null;
   const { input_tokens: input = 0, cache_read_tokens: cached = 0, output_tokens: output = 0 } = row;
-  if (![input, cached, output].every(n => Number.isSafeInteger(n) && n >= 0)) {
+  if (!validTokenCounts(input, cached, output) ||
+      ((input || cached || output) && (!Number.isSafeInteger(row.step_index) || row.step_index < 0))) {
     onInvalid?.();
     return null;
   }

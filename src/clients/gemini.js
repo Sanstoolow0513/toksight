@@ -2,6 +2,7 @@ import os from 'node:os';
 import { identifyReplay, identifyUsage } from '../usageidentity.js';
 import path from 'node:path';
 import { listDirectory, readJson, readJsonl, walkFiles } from '../fsutils.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'gemini';
 export const label = 'Gemini CLI';
@@ -28,9 +29,10 @@ async function readSession(file, requests, imports, onInvalid) {
       if (Number.isSafeInteger(time)) importedAt = Math.min(importedAt, time);
       return;
     }
-    if (message?.type !== 'gemini' || typeof message.id !== 'string' || !message.id || !message.tokens) return;
+    if (message?.type !== 'gemini' || !usageObject(message.tokens, onInvalid)) return;
     const { input = 0, output = 0, cached = 0, tool = 0, thoughts = 0 } = message.tokens;
-    if (![input, output, cached, tool, thoughts].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input) {
+    if (!validTokenCounts(input, output, cached, tool, thoughts) || cached > input ||
+        typeof message.id !== 'string' || !message.id) {
       onInvalid?.();
       return;
     }

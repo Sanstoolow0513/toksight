@@ -3,6 +3,7 @@ import path from 'node:path';
 import { walkFiles, readJsonl, pathExists } from '../fsutils.js';
 import { openSqliteReadOnly } from './sqlite.js';
 import { identifyZcode } from '../usageidentity.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'zcode';
 export const label = 'ZCode';
@@ -25,14 +26,14 @@ export async function collect({ env, home, roots, onInvalid } = {}) {
   const base = scanRoots[0];
   const warnings = [];
 
-  const dbEntries = await collectFromDb(base, warnings);
+  const dbEntries = await collectFromDb(base, warnings, onInvalid);
   if (dbEntries) return { entries: dbEntries, warnings };
 
   const entries = await collectFromRollout(base, warnings, onInvalid);
   return { entries, warnings };
 }
 
-async function collectFromDb(base, warnings) {
+async function collectFromDb(base, warnings, onInvalid) {
   const dbPath = path.join(base, 'cli', 'db', 'db.sqlite');
   // A missing db just means ZCode never wrote one — fall back to rollout
   // silently; the warning fires only when the db exists but cannot be read
@@ -70,6 +71,10 @@ async function collectFromDb(base, warnings) {
       const output = r.output_tokens ?? 0;
       const cacheRead = r.cache_read_input_tokens ?? 0;
       const cacheWrite = r.cache_creation_input_tokens ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite, r.reasoning_tokens ?? 0)) {
+        onInvalid?.();
+        continue;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) continue;
       entries.push(identifyZcode({
         client: id,
@@ -106,11 +111,15 @@ async function collectFromRollout(base, warnings, onInvalid) {
     await readJsonl(file, (o) => {
       if (!o || o.type !== 'model_io') return;
       const usage = o.response?.usage;
-      if (!usage) return;
+      if (!usageObject(usage, onInvalid)) return;
       const input = usage.inputTokens ?? 0;
       const output = usage.outputTokens ?? 0;
       const cacheRead = usage.cacheReadTokens ?? 0;
       const cacheWrite = usage.cacheWriteTokens ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite)) {
+        onInvalid?.();
+        return;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) return;
       // Contract: ms epoch or null; NaN from a malformed timestamp must not
       // leak past the date filters (see claude.js).

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { codexCounters, reconcileCounters } from './codexcounters.js';
+import { codexCounters, codexMeasurement, reconcileCounters } from './codexcounters.js';
 
 // Source IDs identify successive versions of a request. Keep the opaque hash
 // separate from public usage fields and from the portable v1 fingerprint.
@@ -88,17 +88,6 @@ export function mergeLegacyRows(local, imported) {
 
 const totalTokens = (entry) => entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheWriteTokens;
 
-function codexMeasurement(row, prior) {
-  // Never widen the interval after pruning or rotating its predecessor.
-  const old = prior.codex?.from, next = row.codex?.from;
-  if (!row.codex || next === null || (old != null && (next == null || old > next))) return prior;
-  // Early v2 archives had the raw replay identity but no checkpoint. For
-  // that same cumulative snapshot the smaller delta covers less overlap.
-  if (old == null && next != null && row.replay_key === prior.replay_key &&
-      totalTokens(prior.entry) < totalTokens(row.entry)) return prior;
-  return row;
-}
-
 function mergeReplay(row, prior, importing) {
   // Prefer SQLite across ZCode layouts, but accept refreshed metadata in
   // the same layout. Either Codex segment can lack session or turn headers.
@@ -140,6 +129,11 @@ function selectObservation(match, importing) {
       isDeepStrictEqual(match.row.codex, prior.codex) && match.row.replay_key === prior.replay_key;
   } else if (row.replay_key?.startsWith('gemini-copy:') && prior.replay_key?.startsWith('gemini:')) {
     match.keepExisting = true;
+  } else if (row.replay_key?.startsWith('gemini:') &&
+      prior.replay_key === row.replay_key.replace(':', '-copy:')) {
+    // Once an original arrives, consume the copy. Otherwise another real
+    // session with the same message and counters could claim it again.
+    match.keepExisting = false;
   }
 }
 

@@ -86,6 +86,29 @@ test('an unreadable OpenCode JSON record does not turn saved usage into stale hi
   assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
 });
 
+test('a malformed Claude snapshot cannot hide a valid one or authorize cleanup', async t => {
+  const { ctx, db, web, write, cli } = fixture(t);
+  const valid = message('same', 1);
+  const malformed = message('same', 2);
+  malformed.message.usage.input_tokens = '100';
+  const broken = message('other', 3);
+  write(claudeFile, valid, broken);
+  await web.refresh();
+  broken.message.usage = 'damaged';
+  write(claudeFile, valid, malformed, broken);
+  assert.deepEqual((await cli()).map(e => e.outputTokens), [1, 3]);
+  const report = await web.refresh();
+  assert.match(report.warnings.join(' '), /claude: skipped 2 invalid records/);
+  const scan = db.read().scans.find(s => s.client === 'claude');
+  assert.deepEqual([scan.status, scan.entries], ['partial', 1]);
+  assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+  write(claudeFile, valid, { type: 'assistant', message: {} },
+    { type: 'assistant', message: { usage: { input_tokens: 0, output_tokens: 0 } } });
+  await web.refresh();
+  assert.equal(db.read().scans.find(s => s.client === 'claude').status, 'ok');
+  assert.equal(pruneHistory({}, ctx).matched, 1);
+});
+
 test('malformed OpenCode SQLite payloads protect history while other rows still refresh', async t => {
   const { ctx, home, db, web } = fixture(t);
   const dir = path.join(home, '.local/share/opencode');
@@ -171,6 +194,115 @@ test('Codex can use a retained predecessor for a newly observed cumulative event
   const since = Date.parse(end.timestamp);
   assert.deepEqual(tokenCounts(await cli({ since, clients: ['codex'] })), [270]);
   await check(entries => assert.deepEqual(tokenCounts(entries), [110, 180, 270]));
+});
+
+test('same-millisecond Codex checkpoints stay ordered through rotation, backfill and repeated restore', async t => {
+  for (const timestamp of [first.timestamp, end.timestamp]) {
+    const { write, web, check, db } = fixture(t);
+    const tied = { ...middle, timestamp };
+    const verify = entries => assert.deepEqual(tokenCounts(entries), [110, 180, 270]);
+    write(segment(0), meta, turn, first, tied, end);
+    await web.refresh();
+    const complete = db.exportDatabase();
+    write(segment(0), meta, turn, first, end);
+    await check(verify);
+    const late = fixture(t);
+    late.write(segment(0), meta, turn, first, end);
+    await late.web.refresh();
+    const partial = late.db.exportDatabase();
+    late.write(segment(0), meta, turn, tied);
+    await late.check(verify);
+    for (const backup of [partial, complete, partial]) {
+      db.importDatabase(backup);
+      verify(db.read().entries);
+    }
+  }
+});
+
+test('last-only Codex usage is subtracted from overlapping cumulative deltas exactly once', async t => {
+  const onlyLast = structuredClone(middle);
+  delete onlyLast.payload.info.total_token_usage;
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [110, 180, 270]);
+  for (const [a, b] of [[end, onlyLast], [onlyLast, end]]) {
+    const { ctx, write, web, db, check, cli } = fixture(t);
+    write(segment(0), meta, turn, first, a);
+    await web.refresh();
+    write(segment(0), meta, turn, first, b);
+    assert.deepEqual(tokenCounts(await cli({ since: Date.parse(end.timestamp) })), [270]);
+    await check(verify);
+    await check(verify);
+    write(segment(0), meta, turn, first, onlyLast, end);
+    await check(verify);
+    write(segment(0), meta, turn, first, end);
+    await check(verify);
+    assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 180);
+    await check(entries => assert.deepEqual(tokenCounts(entries), [110, 270]));
+    assert.equal(db.importDatabase(db.exportDatabase()).duplicates, 2);
+  }
+});
+
+test('last-only increments tied with a Codex counter keep their position when logs rotate', async t => {
+  const before = structuredClone(middle);
+  delete before.payload.info.total_token_usage;
+  before.timestamp = end.timestamp;
+  const split = fixture(t);
+  split.write(segment(0), meta, turn, first, before);
+  await split.web.refresh();
+  split.write(segment(0), meta, turn, first, end);
+  await split.check(entries => assert.deepEqual(tokenCounts(entries), [110, 180, 270]));
+
+  // The increment can also be *after* the cumulative request. Its tokens
+  // were not in that counter, so losing the increment's file must not
+  // retroactively reduce the saved difference.
+  const full = fixture(t);
+  full.write(segment(0), meta, turn, first, end, before);
+  await full.web.refresh();
+  full.write(segment(0), meta, turn, first, end);
+  await full.check(entries => assert.deepEqual(tokenCounts(entries), [110, 180, 450]));
+});
+
+test('a scoped Codex query includes earlier increments even when the last visible baseline is in range', async t => {
+  const { write, web, cli, check } = fixture(t);
+  const events = [0, 1, 2, 3].map(i => ({
+    type: 'token_count', timestamp: new Date(2026, 7, i + 1, 12).toISOString(),
+    info: {
+      ...(i === 0 || i === 3 ? { total_token_usage: { input_tokens: (i + 1) * 10 } } : {}),
+      ...(i < 3 ? { last_token_usage: { input_tokens: 10 } } : {}),
+    },
+  }));
+  const [a, b, c, d] = events;
+  write(segment(0), meta, turn, a, b);
+  await web.refresh();
+  write(segment(0), meta, turn, a, c, d);
+  const since = Date.parse(c.timestamp);
+  assert.deepEqual(tokenCounts(await cli({ since })), [10, 10]);
+  await check(entries => assert.deepEqual(tokenCounts(entries), [10, 10, 10, 10]));
+
+  // Reverse the order: the cumulative tail is now only in saved history.
+  const other = fixture(t);
+  other.write(segment(0), meta, turn, a, c, d);
+  await other.web.refresh();
+  other.write(segment(0), meta, turn, b);
+  assert.deepEqual(tokenCounts(await other.cli({ since: Date.parse(d.timestamp) })), [10]);
+  await other.check(entries => assert.deepEqual(tokenCounts(entries), [10, 10, 10, 10]));
+});
+
+test('a newer last-only increment cannot bring back a previously pruned charge', async t => {
+  const { ctx, write, web, check } = fixture(t);
+  const increment = (second, input) => ({
+    type: 'token_count', timestamp: new Date(2026, 7, 29, 12, 0, second).toISOString(),
+    info: { last_token_usage: { input_tokens: input } },
+  });
+  const start = increment(1, 10), tail = increment(4, 0);
+  start.info.total_token_usage = { input_tokens: 10 };
+  tail.info = { total_token_usage: { input_tokens: 57 } };
+  write(segment(0), meta, turn, start, increment(2, 30), tail);
+  await web.refresh();
+  write(segment(0), meta, turn, start, tail);
+  await web.refresh();
+  assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 30);
+  write(segment(0), meta, turn, start, increment(3, 5), tail);
+  for (let i = 0; i < 2; i++) await check(entries => assert.deepEqual(tokenCounts(entries), [5, 10, 12]));
 });
 
 test('a cumulative-only tail still present in the logs is not prunable if its baseline rotates out', async t => {

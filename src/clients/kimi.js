@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl, readJson } from '../fsutils.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'kimi';
 export const label = 'Kimi Code';
@@ -66,11 +67,15 @@ export async function collect({ env, home, roots, onInvalid } = {}) {
       }
       if (!o || o.type !== 'usage.record') return;
       const usage = o.usage;
-      if (!usage || typeof usage !== 'object') return;
+      if (!usageObject(usage, onInvalid)) return;
       const input = usage.inputOther ?? 0;
       const output = usage.output ?? 0;
       const cacheRead = usage.inputCacheRead ?? 0;
       const cacheWrite = usage.inputCacheCreation ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite)) {
+        onInvalid?.();
+        return;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) return;
       const time = typeof o.time === 'number' ? o.time : o.time ? Date.parse(o.time) : NaN;
       const request = requests.get(`${o.agentId ?? agentId}\0${o.usageScope ?? ''}`);
