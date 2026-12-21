@@ -213,6 +213,14 @@ export function eventWriter(db) {
 export function reconcileEvents(db, write, clients, rows, options) {
   const stored = readEventRows(db, { clients });
   const result = reconcileUsage(stored, rows, options);
+  if (result.aliases.length) {
+    // Both callers hold the write transaction. The replacement carries
+    // both sources, so failure to write it also rolls back this coalescing.
+    const removeAlias = db.prepare('DELETE FROM usage_events WHERE id = ? AND fingerprint = ?');
+    for (const { duplicate } of result.aliases) {
+      if (removeAlias.run(duplicate.id, duplicate.fingerprint).changes !== 1) throw new Error('usage alias changed');
+    }
+  }
   for (const { row, prior, fingerprint } of result.corrections) write({ ...row, fingerprint }, prior);
   return result;
 }

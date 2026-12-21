@@ -662,6 +662,29 @@ test('a backup ending at the same total can cover a different set of increments'
   source.write(segment(0), meta, turn, start, tail);
   await source.web.refresh();
   const backup = source.db.exportDatabase();
+  const local = [early, b, c, tail];
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30, 40]);
+  const other = fixture(t);
+  other.write(segment(0), meta, turn, ...local);
+  await other.web.refresh();
+  const second = other.db.exportDatabase();
+  for (const [one, two] of [[backup, second], [second, backup]]) {
+    const { db, web, write, ctx } = fixture(t);
+    db.importDatabase(one);
+    db.importDatabase(two);
+    verify(db.read().entries);
+    assert.equal(db.importDatabase(backup).duplicates, 1);
+    assert.equal(db.importDatabase(second).duplicates, 4);
+    write(segment(0), meta, turn, early, start, b, c, tail);
+    await web.refresh();
+    write(segment(0), meta, turn);
+    await web.refresh();
+    assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+  }
+  source.write(segment(0), meta, turn, ...local);
+  assert.deepEqual(tokenCounts(await source.cli({ since: Date.parse(tail.timestamp) })), [20]);
+  await source.check(verify);
+  await source.check(verify);
   for (const importFirst of [true, false]) {
     const { db, ctx, write, web, check } = fixture(t);
     if (importFirst) db.importDatabase(backup);
@@ -674,6 +697,90 @@ test('a backup ending at the same total can cover a different set of increments'
     await web.refresh();
     assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 30);
     assert.deepEqual(tokenCounts(db.read().entries), [30, 40]);
+  }
+});
+
+test('one saved difference can split into new details and a smaller unobserved gap', async t => {
+  const a = counter(0, 10, 10), start = counter(1, 30), b = counter(2, null, 30);
+  const c = counter(3, null, 40), tail = counter(4, 100);
+  const backups = [];
+  for (const frames of [[a, b, tail], [start, c, tail]]) {
+    const { db, web, write } = fixture(t);
+    write(segment(0), meta, turn, ...frames);
+    await web.refresh();
+    backups.push(db.exportDatabase());
+  }
+  for (const [one, two] of [backups, backups.toReversed()]) {
+    const { db, web, write, check } = fixture(t);
+    db.importDatabase(one);
+    db.importDatabase(two);
+    const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30, 40]);
+    verify(db.read().entries);
+    for (const bytes of backups) assert.equal(db.importDatabase(bytes).imported, 0);
+    verify(db.read().entries);
+    write(segment(0), meta, turn, a, start, b, c, tail);
+    await check(verify);
+    await web.refresh();
+    verify(db.read().entries);
+  }
+});
+
+test('an older same-time increment stays before a repeated total after filling the gap', async t => {
+  const a = counter(0, 10, 10), c = counter(2, null, 30), d = counter(2, 60);
+  for (const b of [counter(1, 30, 20), counter(1, null, 20)]) {
+    const { write, web, check, cli } = fixture(t);
+    write(segment(0), meta, turn, a, c, d);
+    await web.refresh();
+    write(segment(0), meta, turn, b, d);
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(tokenCounts(await cli({ since: Date.parse(c.timestamp) })), [30]);
+      await check(entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30]));
+    }
+  }
+});
+
+test('a confirmed same-time duplicate coalesces two previously separate saved rows', async t => {
+  const a = counter(0, 10, 10), c = counter(1, null, 30), d = counter(1, 40);
+  const source = fixture(t);
+  source.write(segment(0), meta, turn, a, d);
+  await source.web.refresh();
+  const charges = new DatabaseSync(source.db.file);
+  try {
+    charges.prepare('UPDATE usage_events SET reported_cost = 1, cost_usd = 0.42 WHERE timestamp = ?').run(Date.parse(d.timestamp));
+  } finally { charges.close(); }
+  const backup = source.db.exportDatabase();
+  for (const imported of [true, false]) {
+    const { write, web, db, ctx, check } = fixture(t);
+    write(segment(0), meta, turn, a, c);
+    await web.refresh();
+    if (imported) db.importDatabase(backup);
+    else {
+      write(segment(0), meta, turn, a, d);
+      await web.refresh();
+    }
+    write(segment(0), meta, turn, a, c, d);
+    const verify = entries => {
+      assert.deepEqual(tokenCounts(entries), [10, 30]);
+      if (imported) assert.equal(entries.find(e => e.inputTokens === 30).costUsd, 0.42);
+    };
+    if (imported) {
+      const sql = new DatabaseSync(db.file);
+      try {
+        const original = sql.prepare('SELECT * FROM usage_events JOIN usage_sources ON event_id = id ORDER BY id');
+        const before = original.all();
+        assert.equal(before.length, 3);
+        sql.exec("CREATE TRIGGER reject_alias BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT, 'reject alias'); END");
+        await assert.rejects(web.refresh(), /reject alias/);
+        assert.deepEqual(original.all(), before);
+        sql.exec('DROP TRIGGER reject_alias');
+      } finally { sql.close(); }
+    }
+    await check(verify);
+    await check(verify);
+    assert.equal(readDatabaseBackup(db.exportDatabase()).rows.length, 2);
+    write(segment(0), meta, turn);
+    await web.refresh();
+    assert.equal(pruneHistory({ confirm: true }, ctx).removed, imported ? 0 : 2);
   }
 });
 

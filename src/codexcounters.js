@@ -183,8 +183,37 @@ function protectBackupSpan(source, { billed, corrections }) {
   if (owner.archived) corrections.set(owner.prior, owner);
 }
 
-// The part of a delta resolved by new observations is the original
-// amount minus the remaining charge. Require all four counters to agree.
+// Equal tokens alone do not identify an earlier request. Check both
+// counter bounds as well as the time (including ties at the start).
+function inInterval(part, start, end) {
+  return !start || (part.entry.timestamp >= start.time && (!part.codex.total ||
+    (covers(end, part.codex.total) && covers(subtract(part.codex.total, vector(part.entry)), start.total))));
+}
+
+// A start restored from the other scan is not itself a billed event.
+// Removing the part of a wider delta explained by the new observations
+// can leave usage before that boundary. Keep that portion at the original
+// endpoint until an actual request accounts for it.
+function earlierGap(source, parts, boundary) {
+  if (!boundary?.baseline || !source) return null;
+  const start = intervalStart(source);
+  if (!start || start.time > boundary.row.entry.timestamp) return null;
+  const gap = subtract(boundary.row.codex.total, start.total);
+  if (!validTotal(gap) || !counterSize(gap)) return null;
+  let amount = vector(source.entry);
+  for (let i = parts.length - 1; i >= 0 && inInterval(parts[i].row, start, source.codex.total); i--) {
+    amount = subtract(amount, vector(parts[i].row.entry));
+    if (!validTotal(amount) || !counterSize(amount)) return null;
+  }
+  if (!covers(gap, amount)) return null;
+  if (counterSize(amount) === size(source.entry)) return source;
+  const entry = { ...source.entry, ...tokenFields(amount) };
+  const from = Math.max(source.codex.from, parts.at(-1).row.entry.timestamp);
+  return { ...source, entry, fingerprint: null, codex: { ...source.codex, from, anchor: start } };
+}
+
+// The part resolved by new observations is the original amount minus
+// the remaining charge. All four counters have to agree.
 function coveredParts(parts, source, remainder, backed, state) {
   const { entry, codex } = source;
   if (remainder && size(entry) <= size(remainder)) return [];
@@ -193,11 +222,8 @@ function coveredParts(parts, source, remainder, backed, state) {
   let eligible = false;
   for (let i = parts.length - 1; i >= 0; i--) {
     const part = parts[i].row;
+    if (!inInterval(part, start, codex?.total)) break;
     const amount = vector(part.entry);
-    // Equal tokens alone do not identify an earlier request. A known
-    // cumulative start also distinguishes events in the same millisecond.
-    if (start && (part.entry.timestamp < start.time ||
-        (part.codex.total && !covers(subtract(part.codex.total, amount), start.total)))) break;
     eligible = true;
     for (let j = 0; j < remaining.length; j++) remaining[j] -= amount[j];
     if (remaining.every(n => n === 0)) return parts.splice(i);
@@ -217,15 +243,40 @@ function linkSaved(match, saved, { used, corrections }) {
   if (!match.keepExisting || match.row.codex?.from === null) match.row = saved.row;
 }
 
-function splitDelta(item, observation, repeated, state) {
-  const { fresh, retained, matches, used, importing } = state;
+// A last-only observation and a total can be seen in separate scans.
+// Persist their ordering as soon as the combined timeline confirms it,
+// even when the increment belongs to an archived segment.
+function confirmIncrement(increment, total, corrections) {
+  increment.row = { ...increment.row, codex: { total } };
+  increment.keepExisting = false;
+  if (increment.archived) corrections.set(increment.prior, increment);
+}
+
+// Never retire a stored event on a partial counter match. Both old rows
+// must exist, and a live or restored explicit observation must now confirm
+// the same time, endpoint and charge as the redundant saved difference.
+function confirmedAlias(item, actual) {
+  if (!item.archived || item.prior.codex.from == null || !actual.prior || actual.archived) return false;
+  const { codex, entry } = actual.row;
+  return codex.from === undefined && codex.total && entry.timestamp === item.row.entry.timestamp &&
+    compareCounters(codex.total, item.row.codex.total) === 0 &&
+    compareCounters(vector(entry), vector(item.row.entry)) === 0;
+}
+
+function splitDelta(item, observation, repeated, state, anchor) {
+  const { fresh, retained, matches, used, importing, corrections } = state;
   const remainder = repeated ? null : item.row.entry;
+  const savedGap = repeated ? earlierGap(item.prior, fresh, anchor) : null;
+  const currentGap = repeated && !item.archived ? earlierGap(observation, retained, anchor) : null;
   let unmatched;
   // Carry the saved backup's protection through each partial split. Only
   // reuse its physical row once no charge remains at the original time.
   if (item.prior && (repeated || item.prior.import_kind)) {
-    const parts = coveredParts(fresh, item.prior, remainder, item.prior.import_kind, state);
-    if (repeated) {
+    const parts = coveredParts(fresh, item.prior, savedGap?.entry ?? remainder, item.prior.import_kind, state);
+    if (savedGap) {
+      unmatched = item.prior;
+      if (savedGap !== item.prior) corrections.set(unmatched, { row: savedGap, prior: unmatched });
+    } else if (repeated) {
       const active = parts.shift();
       if (active) {
         used.add(item.prior);
@@ -240,16 +291,34 @@ function splitDelta(item, observation, repeated, state) {
   // In the opposite direction a wider backup can cover saved requests.
   // A wider local delta alone must not make missing history current.
   if (item.archived || (!repeated && !importing)) return;
-  const parts = observation.codex?.from == null ? [] : coveredParts(retained, observation, remainder, importing, state);
+  const parts = observation.codex?.from == null ? [] :
+    coveredParts(retained, observation, currentGap?.entry ?? remainder, importing, state);
+  if (currentGap) {
+    item.row = currentGap;
+    item.prior = unmatched ?? null;
+    item.keepExisting = false;
+    if (unmatched) corrections.delete(unmatched);
+  }
   if (repeated && !parts.length) {
-    if (!unmatched) item.redundant = true;
+    if (savedGap && !currentGap) {
+      item.row = savedGap;
+      item.keepExisting = savedGap === unmatched;
+      corrections.delete(unmatched);
+    } else if (!unmatched && !currentGap) {
+      // The saved delta may have gone entirely to other requests. An
+      // incoming positive delta with no replacement still represents a
+      // different gap. A provisional observation remains unbillable.
+      item.prior = null;
+      item.row = observation;
+      item.keepExisting = false;
+    }
     return;
   }
   // The two deltas can refer to disjoint gaps. If the saved one has no
   // replacement, keep it separately rather than transferring its origin.
-  if (unmatched) used.delete(unmatched);
+  if (unmatched && !currentGap) used.delete(unmatched);
   for (const [i, saved] of parts.entries()) {
-    const match = repeated && i === 0 ? item : { row: saved.row, supplemental: true };
+    const match = repeated && !currentGap && i === 0 ? item : { row: saved.row, supplemental: true };
     if (match.supplemental) matches.push(match);
     linkSaved(match, saved, state);
   }
@@ -315,7 +384,7 @@ export function reconcileCounters(matches, stored, used, importing) {
   for (const prior of stored) {
     if (prior.codex && !used.has(prior)) add({ row: prior, prior, archived: true });
   }
-  const corrections = new Map();
+  const corrections = new Map(), aliases = [];
   for (const timeline of sessions.values()) {
     if (!timeline.some(item => item.row.codex.from !== undefined ||
         item.row.codex.backupStart || item.prior?.codex?.backupStart)) continue;
@@ -350,7 +419,13 @@ export function reconcileCounters(matches, stored, used, importing) {
       if (!repeated && item.row.codex.from !== null) state.billed.push(item);
       if (item.prior?.codex?.backupStart) protectBackupSpan(item.prior, state);
       if (importing && !item.archived && observation.codex?.backupStart) protectBackupSpan(observation, state);
-      if (codex.from != null) splitDelta(item, observation, repeated, state);
+      if (repeated && time === entry.timestamp && !baseline.previous.row.codex.total) {
+        confirmIncrement(baseline.previous, codex.total, corrections);
+      }
+      if (repeated && confirmedAlias(item, baseline.previous)) {
+        used.add(item.prior);
+        aliases.push({ match: baseline.previous, duplicate: item.prior });
+      } else if (codex.from != null) splitDelta(item, observation, repeated, state, anchor);
       else if (repeated && !increments.length && anchor?.row.codex.from != null && retained.at(-1) === anchor) {
         // A rollout can rotate down to just a repeat of the saved
         // difference. Its total is still present, so it isn't stale.
@@ -368,5 +443,5 @@ export function reconcileCounters(matches, stored, used, importing) {
       else if (!item.prior && item.row.codex.from !== null) fresh.push(item);
     }
   }
-  return [...corrections.values()];
+  return { corrections: [...corrections.values()], aliases };
 }

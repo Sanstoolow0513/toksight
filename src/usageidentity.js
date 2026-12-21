@@ -127,8 +127,7 @@ function selectObservation(match, importing) {
     // Keep each side's original baseline and amount when combining them.
     if (row.codex) match.observation = row;
     match.row = mergeReplay(row, prior, importing);
-    match.keepExisting = importing && isDeepStrictEqual(match.row.entry, prior.entry) &&
-      isDeepStrictEqual(match.row.codex, prior.codex) && match.row.replay_key === prior.replay_key;
+    match.keepExisting = false;
   } else if (row.replay_key?.startsWith('gemini-copy:') && prior.replay_key?.startsWith('gemini:')) {
     match.keepExisting = true;
   } else if (row.replay_key?.startsWith('gemini:') &&
@@ -137,6 +136,23 @@ function selectObservation(match, importing) {
     // session with the same message and counters could claim it again.
     match.keepExisting = false;
   }
+}
+
+// Fold provenance before retiring a confirmed pair of Codex aliases.
+// Prefer the explicit request's identity and keep any trusted charge.
+function combineOrigins({ match, duplicate }) {
+  const prior = match.prior;
+  const usePrice = prior.price_id == null && prior.entry.model === duplicate.entry.model;
+  match.prior = {
+    ...prior,
+    import_kind: prior.import_kind ?? duplicate.import_kind,
+    local_state: duplicate.local_state === 'current' ? 'current' : prior.local_state ?? duplicate.local_state,
+    ...(usePrice ? { price_id: duplicate.price_id, price: duplicate.price } : {}),
+    ...(!prior.reported_cost && duplicate.reported_cost ? {
+      reported_cost: 1, entry: { ...prior.entry, costUsd: duplicate.entry.costUsd },
+    } : {}),
+  };
+  match.keepExisting = false;
 }
 
 // A native ID or a Codex snapshot is stronger evidence than the normalized
@@ -211,9 +227,21 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
     }
     selectObservation(match, importing);
   }
-  const corrections = reconcileCounters(matches, stored, used, importing);
+  const { corrections, aliases } = reconcileCounters(matches, stored, used, importing);
   const missing = stored.filter(row => !used.has(row));
-  matches = matches.filter(match => !match.redundant && match.row.codex?.from !== null);
+  matches = matches.filter(match => match.row.codex?.from !== null);
+  // The final counters, including unresolved backup ranges, are known
+  // only after the whole session has been reconciled.
+  if (importing) {
+    for (const match of matches) {
+      const { row, prior } = match;
+      if (prior && !match.keepExisting && (row.entry.client === 'codex' || row.entry.client === 'zcode')) {
+        match.keepExisting = isDeepStrictEqual(row.entry, prior.entry) &&
+          isDeepStrictEqual(row.codex, prior.codex) && row.replay_key === prior.replay_key;
+      }
+    }
+  }
+  for (const alias of aliases) combineOrigins(alias);
   const assigned = new Set(byId.keys()), next = new Map();
   function assignFingerprint(match) {
     const { row } = match;
@@ -231,7 +259,7 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
   }
   for (const match of matches) assignFingerprint(match);
   for (const correction of corrections) assignFingerprint(correction);
-  return { matches, missing, corrections };
+  return { matches, missing, corrections, aliases };
 }
 
 export function mergeLiveRows(stored, incoming) {
