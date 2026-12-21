@@ -380,6 +380,8 @@ test('invalid private Codex metadata cannot be imported or used as a baseline', 
     { total: [1000, 500, 100, 100], anchor: { time: 0, total: [0, 0, 0, 0] } },
     { total: [1000, 500, 100, 100], from: 0, anchor: { time: 1, total: [0, 0, 0, 0] } },
     { total: [1000, 500, 100, 100], from: 1, anchor: { time: 0, total: [1000, 500, 100, 100] } },
+    { total: [1000, 500, 100, 100], from: 1, deducted: 'codex:' + '0'.repeat(64) },
+    { total: [1000, 500, 100, 100], from: 1, anchor: { time: 0, total: [0, 0, 0, 0] }, deducted: 'raw' },
   ].entries()) {
     const file = path.join(source.home, 'invalid-' + i + '.sqlite');
     writeFileSync(file, bytes);
@@ -902,6 +904,48 @@ test('a tied Codex correction respects input, cache, output and reasoning indepe
     assert.deepEqual([tail.inputTokens, tail.cacheReadTokens, tail.outputTokens, tail.reasoningTokens], [14, 22, 4, 3]);
     assert.equal(summarize(entries).totalTokens, 131);
   });
+});
+
+test('confirming a Codex duplicate undoes only the extra deduction even after pruning an increment', async t => {
+  const a = counter(0, 10, 10), b = counter(1, null, 20), d = counter(1, 30);
+  const end = counter(3, 120);
+  for (const doubleCounted of [true, false]) {
+    const { ctx, db, web, write, check, cli } = fixture(t);
+    const refresh = async (...events) => {
+      write(segment(0), meta, turn, ...events);
+      await web.refresh();
+    };
+    // Both histories have an end delta of 30 and the same baseline time
+    // after cleanup. Only the first had already deducted B alongside D.
+    const removed = doubleCounted ? 40 : 60;
+    const f = counter(2, null, removed);
+    if (doubleCounted) await refresh(b);
+    await refresh(a, d, f, end);
+    await refresh(a, d, end);
+    const time = Date.parse(f.timestamp);
+    assert.equal(pruneHistory({ since: time, until: time }, ctx).totalTokens, removed);
+    assert.equal(pruneHistory({ since: time, until: time, confirm: true }, ctx).removed, 1);
+    if (!doubleCounted) await refresh(b);
+    const before = db.exportDatabase();
+    write(segment(0), meta, turn, a, b, d, end);
+    const tail = 90 - removed;
+    assert.deepEqual(tokenCounts(await cli({ since: Date.parse(end.timestamp) })), [tail]);
+    await check(entries => assert.deepEqual(tokenCounts(entries), [10, 20, tail]));
+    const snapshot = db.exportDatabase();
+    assert.equal(db.importDatabase(snapshot).duplicates, 3);
+    for (const [one, two] of [[before, snapshot], [snapshot, before]]) {
+      const target = fixture(t);
+      target.db.importDatabase(one);
+      target.db.importDatabase(two);
+      assert.deepEqual(tokenCounts(target.db.read().entries), [10, 20, tail]);
+      assert.equal(target.db.importDatabase(before).duplicates, 4);
+      assert.doesNotMatch(JSON.stringify(await target.web()), /codexCounters|deducted|replay_key/);
+    }
+    write(segment(0), meta, turn, a, b, d, f, end);
+    for (let i = 0; i < 2; i++) {
+      await check(entries => assert.equal(summarize(entries).totalTokens, 120));
+    }
+  }
 });
 
 test('a headerless request replacing a Codex difference keeps its billing channel and known model', async t => {

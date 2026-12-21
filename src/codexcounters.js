@@ -100,35 +100,45 @@ export function validCounters(entry, checkpoint) {
   const validTime = t => Number.isSafeInteger(t) && t >= -8640000000000000 && t <= entry.timestamp;
   const validStart = start => validTime(start?.time) && validTotal(start.total) && Object.keys(start).length === 2 &&
     covers(subtract(checkpoint.total, vector(entry)), start.total);
-  return validTotal(checkpoint?.total) && Object.keys(checkpoint).every(k => ['total', 'from', 'anchor', 'backupStart'].includes(k)) &&
+  return validTotal(checkpoint?.total) && Object.keys(checkpoint).every(k => ['total', 'from', 'anchor', 'backupStart', 'deducted'].includes(k)) &&
     (!Object.hasOwn(checkpoint, 'from') || validTime(checkpoint.from)) &&
     (!Object.hasOwn(checkpoint, 'anchor') || (checkpoint.from != null && validStart(checkpoint.anchor) &&
       checkpoint.anchor.time <= checkpoint.from)) &&
-    (!Object.hasOwn(checkpoint, 'backupStart') || validStart(checkpoint.backupStart));
+    (!Object.hasOwn(checkpoint, 'backupStart') || validStart(checkpoint.backupStart)) &&
+    (!Object.hasOwn(checkpoint, 'deducted') || (checkpoint.anchor != null && typeof checkpoint.deducted === 'string' &&
+      /^codex:[a-f0-9]{64}$/.test(checkpoint.deducted)));
 }
 
 // Last-only observations advance the preceding counter. If its file has
 // already gone, recover the old baseline from the saved delta. Increments
 // at or before that baseline are already accounted for.
-function baselineFor({ entry, codex }, previous, increments, restored) {
-  let total = previous?.row.codex.total, anchor;
+function baselineFor({ entry, codex }, previous, increments) {
+  let total = previous?.row.codex.total, anchor, deducted;
+  const checkpoint = previous?.row;
   for (const increment of increments) {
     const time = increment.row.entry.timestamp;
     if (codex.from != null && time > codex.from && (!previous || previous.row.entry.timestamp <= codex.from)) {
-      const delta = restored ?? vector(entry);
+      const delta = vector(entry);
       const saved = subtract(codex.total, delta);
       if (!total || previous.row.entry.timestamp < codex.from || compareCounters(saved, total) > 0) {
         total = saved;
         anchor = codex.anchor ?? { time: codex.from, total };
+        deducted = codex.deducted;
       }
     }
     if (total) {
       anchor ??= { time: previous.row.entry.timestamp, total };
+      // Preserve evidence of an actual second subtraction. A subsequent
+      // cleanup can remove the later increments needed to reconstruct it.
+      if (checkpoint?.codex.from != null && time === anchor.time && time === checkpoint.entry.timestamp &&
+          compareCounters(vector(increment.row.entry), vector(checkpoint.entry)) === 0) {
+        deducted = increment.row.replay_key;
+      }
       total = addCounters(total, vector(increment.row.entry));
       previous = increment;
     }
   }
-  return { previous, total, anchor };
+  return { previous, total, anchor, deducted };
 }
 
 function intervalStart({ entry, codex }) {
@@ -268,6 +278,13 @@ function confirmIncrement(increment, total, corrections) {
   increment.row = { ...increment.row, codex: { total } };
   increment.keepExisting = false;
   if (increment.archived) corrections.set(increment.prior, increment);
+}
+
+function reviseDelta(item, tokens, codex, corrections) {
+  const { row } = item;
+  item.row = { ...row, fingerprint: null, entry: { ...row.entry, ...tokens }, codex };
+  item.keepExisting = false;
+  if (item.archived) corrections.set(item.prior, item);
 }
 
 // A live or restored explicit request must confirm the same time,
@@ -420,22 +437,25 @@ export function reconcileCounters(matches, stored, used, importing) {
         increments.length = 0;
         continue;
       }
-      const { row } = item;
-      const observation = item.observation ?? row;
-      const { entry, codex } = row;
-      const restored = recoveryLimit(row, combined);
-      const baseline = codex.from !== undefined ? baselineFor(row, anchor, increments, restored) : null;
+      const observation = item.observation ?? item.row;
+      const restored = recoveryLimit(item.row, combined);
+      if (restored && item.row.codex.deducted && item.row.codex.deducted === combined.replay_key) {
+        // Remove only the proven duplicate, retaining the time and
+        // subtraction of any later (possibly pruned) increments.
+        const { deducted, ...next } = item.row.codex;
+        reviseDelta(item, tokenFields(restored), next, corrections);
+      }
+      const { entry, codex } = item.row;
+      const baseline = codex.from !== undefined ? baselineFor(item.row, anchor, increments) : null;
       const time = baseline?.previous?.row.entry.timestamp;
       let repeated = false;
       if (time != null && (codex.from == null || time >= codex.from)) {
         const tokens = measuredDelta(codex.total, baseline);
         if (tokens && (codex.from === null || size(tokens) < size(entry) || (restored && covers(restored, vector(tokens))))) {
-          const corrected = { ...entry, ...tokens };
-          const next = { total: codex.total, from: time };
+          const next = withAnchor({ total: codex.total, from: time }, tokens, baseline.anchor);
           if (codex.backupStart) next.backupStart = codex.backupStart;
-          item.row = { ...row, fingerprint: null, entry: corrected, codex: withAnchor(next, corrected, baseline.anchor) };
-          item.keepExisting = false;
-          if (item.archived) corrections.set(item.prior, item);
+          if (next.anchor && baseline.deducted) next.deducted = baseline.deducted;
+          reviseDelta(item, tokens, next, corrections);
         } else repeated = codex.total.every((n, i) => n === baseline.total[i]);
       }
       if (!repeated && item.row.codex.from !== null) state.billed.push(item);
