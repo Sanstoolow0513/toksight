@@ -44,7 +44,7 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
   async function refresh() {
     if (!inflightRefresh) {
       const run = Promise.resolve()
-        .then(() => collect({ ...base, offline: true, clients: null, since: null, until: null }, { env, home }))
+        .then(() => collect({ ...base, offline: true, clients: null, since: null, until: null }, { env, home, forSnapshot: true }))
         .then((raw) => { assertOpen(); return database.replace(raw); })
         .then((current) => {
           if (!String(current.pricing.sources.litellm).startsWith('unavailable')) startupPricingWarnings = [];
@@ -109,6 +109,12 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
     await refresh();
     return database.read();
   }
+  function snapshotInfo(raw) {
+    return {
+      refreshedAt: raw.refreshedAt, entries: raw.entries.length, historyEntries: raw.historyEntries,
+      scans: raw.scans?.filter(scan => !base.clients || base.clients.includes(scan.client)),
+    };
+  }
   async function reportContext(params, allowed) {
     const time = now();
     let opts;
@@ -135,7 +141,7 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
       ...buildPayload(ctx),
       ...buildWebExtras(ctx.entries, { top: opts.top, now: time, timezone, since: opts.since, until: opts.until }),
       priceDatabase: { ...database.priceStatus(), offline: Boolean(base.offline), updating: Boolean(inflightPrices) },
-      snapshot: { refreshedAt: raw.refreshedAt, entries: raw.entries.length },
+      snapshot: snapshotInfo(raw),
       scopeRange: activityRange(scope),
       costCoverage: buildCostCoverage(ctx.entries, raw),
       comparison: buildComparison(scope, opts, base, raw, time),
@@ -155,7 +161,7 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
     return {
       version: reportVersion, timezone, view: { today: localDate(time, timezone), availableClients: opts.availableClients },
       scopeRange: activityRange(scope),
-      snapshot: { refreshedAt: raw.refreshedAt, entries: raw.entries.length },
+      snapshot: snapshotInfo(raw),
       daily: dailyRows(entries, timezone),
       pricing: { updates: raw.pricing.updates ?? {}, unpricedModels: unpricedModels(entries, raw.pricing.priceFor) },
       warnings: [...raw.warnings, ...warnings, ...startupPricingWarnings],
@@ -226,8 +232,8 @@ export function createWebDataService(base, { collect = collectAll, env, home, da
     return database.exportDatabase();
   };
   getData.importDatabase = async (bytes) => {
-    // An already running scan commits first; imported history then survives
-    // all later scans through its own durable table.
+    // A running scan commits first. Imported events are then protected
+    // independently of which log files are still present.
     if (inflightRefresh) await inflightRefresh;
     return database.importDatabase(bytes);
   };

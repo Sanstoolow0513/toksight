@@ -1,6 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl } from '../fsutils.js';
+import { identifyUsage } from '../usageidentity.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'claude';
 export const label = 'Claude Code';
@@ -16,7 +18,7 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // repeat per message id (one line per content block, or a streaming partial
 // followed by the final snapshot) — dedupe by message id, keeping the snapshot
 // with the largest usage so partials never undercount.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const entries = [];
   const seen = new Map(); // dedupe key -> index of the kept entry
@@ -29,12 +31,18 @@ export async function collect({ env, home, roots } = {}) {
     await readJsonl(file, (o) => {
       if (!o || o.type !== 'assistant') return;
       const msg = o.message;
-      const usage = msg && msg.usage;
-      if (!usage) return;
+      const usage = msg?.usage;
+      if (!usageObject(usage, onInvalid)) return;
       const input = usage.input_tokens ?? 0;
       const cacheRead = usage.cache_read_input_tokens ?? 0;
       const cacheWrite = usage.cache_creation_input_tokens ?? 0;
       const output = usage.output_tokens ?? 0;
+      if (!validTokenCounts(input, cacheRead, cacheWrite, output) ||
+          (msg.model != null && typeof msg.model !== 'string') ||
+          (o.sessionId != null && typeof o.sessionId !== 'string')) {
+        onInvalid?.();
+        return;
+      }
       if (!input && !cacheRead && !cacheWrite && !output) return;
 
       // Contract: ms epoch or null. Date.parse yields NaN on a malformed
@@ -60,6 +68,7 @@ export async function collect({ env, home, roots } = {}) {
       };
 
       const messageId = msg.id || '';
+      identifyUsage(entry, messageId);
       const key = `${o.sessionId || file}/${messageId}`;
       if (messageId) {
         const idx = seen.get(key);
@@ -74,7 +83,7 @@ export async function collect({ env, home, roots } = {}) {
         seen.set(key, entries.length);
       }
       entries.push(entry);
-    });
+    }, onInvalid).catch(err => warnings.push(`claude: cannot read ${file} (${err.code || err.message})`));
   }
 
   return { entries, warnings };

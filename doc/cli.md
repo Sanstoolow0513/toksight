@@ -29,6 +29,19 @@ toksight daily --client claude,codex --since 2026-09-01 --until 2026-09-07
 - 添加 `--offline` 可以跳过公开价格下载，例如 `toksight --offline`。没有可用价格的请求仍计入 token 总数。详见[费用估算](storage-pricing.md#价格目录与费用归属)与[自定义单价](local-pricing.md#自定义单价)。
 - 运行 `toksight web --open` 打开[网页报告](web-report.md#查看与导出报告)。要查看新会话，点击报告页的**刷新**或运行 `toksight refresh`。备份与迁移见[本地导出与合并](storage-pricing.md#数据库备份)。
 
+## 保存与清理历史
+
+普通报告会合并当前日志与已保存的用量，但不会把刚读到的请求写入数据库。若准备清理 Agent 日志，先运行 `toksight refresh` 保存用量。以后再刷新，已保存的记录仍会保留。
+
+`prune-history` 默认只预览。以下示例仅清理截至 2026 年 8 月 31 日、已不在 Codex 日志中的本机记录：
+
+```sh
+toksight prune-history --client codex --until 2026-08-31
+toksight prune-history --client codex --until 2026-08-31 --confirm
+```
+
+预览和确认按同一规则分别查询。命令使用最近一次已提交的采集结果，不会重扫日志。若日志目录或配置变动，先确认 `toksight env` 的目录并刷新。未指定日期时也包含没有时间戳的历史；指定日期后只匹配时间明确的请求。当前日志记录、CSV 或数据库导入记录，以及最近一次采集有警告或失败的客户端不参与清理。清理不改变 Agent 文件和已导出的备份。如果日志恢复，下一次刷新会重新采集。
+
 ## JSON 输出
 
 给报告命令加上 `--json`，例如将最近七天的报告保存到文件：

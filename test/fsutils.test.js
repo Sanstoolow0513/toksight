@@ -88,8 +88,10 @@ test('readJsonl: streams lines and yields null for malformed ones', async () => 
   fs.writeFileSync(file, '{"a":1}\nnot json\n\n{"b":2}\n');
   try {
     const seen = [];
-    await readJsonl(file, (o) => seen.push(o));
+    let invalid = 0;
+    await readJsonl(file, (o) => seen.push(o), () => { invalid++; });
     assert.deepEqual(seen, [{ a: 1 }, null, { b: 2 }]);
+    assert.equal(invalid, 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

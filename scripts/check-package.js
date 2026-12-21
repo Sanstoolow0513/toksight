@@ -253,6 +253,32 @@ async function main() {
     const cliUsage = await run(process.execPath, [cli, '--offline', '--client', 'xai', '--json'], { env });
     assert.deepEqual(JSON.parse(cliUsage.stdout).totals, usage.totals);
     console.log('OK installed xAI CSV preview, deduplication, refresh and CLI totals');
+
+    // The first session is protected by the backup imported above. Add a
+    // local-only request, then simulate rotation of the isolated fixture log.
+    await writeFile(sessionFile, JSON.stringify({
+      type: 'assistant', sessionId: 'temporary-log', timestamp: '2026-08-30T10:00:00Z',
+      message: { id: 'later', model: 'claude-sonnet-4', usage: { input_tokens: 10, output_tokens: 3 } },
+    }) + '\n');
+    assert.equal((await (await fetch(url + '/api/refresh', { method: 'POST' })).json()).entries, 10);
+    const prune = async (...flags) => JSON.parse((await run(process.execPath, [cli, 'prune-history', '--json', ...flags], { env })).stdout);
+    await writeFile(sessionFile, '{"type":"assistant","message":');
+    const incomplete = await (await fetch(url + '/api/refresh', { method: 'POST' })).json();
+    assert.ok(incomplete.warnings.some(warning => warning.startsWith('claude: skipped 1 invalid')));
+    assert.equal((await prune('--confirm')).removed, 0);
+    await rm(sessionFile);
+    assert.equal((await (await fetch(url + '/api/refresh', { method: 'POST' })).json()).entries, 10);
+    const history = await run(process.execPath, [cli, 'daily', '--offline', '--client=claude', '--since=2026-08-28', '--json'], { env });
+    assert.equal(JSON.parse(history.stdout).totals.totalTokens, 233);
+    const preview = await prune();
+    assert.deepEqual([preview.preview, preview.matched, preview.removed, preview.totalTokens], [true, 1, 0, 13]);
+    assert.equal((await (await fetch(url + '/api/data')).json()).snapshot.historyEntries, 1);
+    assert.equal((await prune('--confirm')).removed, 1);
+    const retained = await (await fetch(url + '/api/data')).json();
+    assert.equal(retained.snapshot.entries, 9);
+    assert.equal(retained.clients.claude.totalTokens, 220);
+    assert.equal(retained.clients.xai.totalTokens, 253);
+    console.log('OK installed history retention, scoped CLI reports and explicit cleanup');
     console.log(`Package check passed: toksight ${pkg.version}`);
   } catch (err) {
     if (output) console.error(output);

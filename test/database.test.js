@@ -50,11 +50,11 @@ test('SQLite snapshot survives reopen, retains cost provenance, and notices exte
 
   writer.replace(collected([entry('new', 9)]), '2026-09-08T13:00:00.000Z');
   const second = reader.read();
-  assert.equal(second.entries.length, 1);
-  assert.equal(second.entries[0].model, 'new');
+  assert.equal(second.entries.length, 3);
+  assert.equal(second.entries[2].model, 'new');
+  assert.equal(second.historyEntries, 2);
+  assert.equal(second.reportedCosts.has(second.entries[0]), true);
   assert.equal(second.refreshedAt, '2026-09-08T13:00:00.000Z');
-
-
 });
 
 test('failed SQLite replacement rolls back rows and metadata', () => {

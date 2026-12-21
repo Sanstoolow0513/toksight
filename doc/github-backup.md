@@ -11,6 +11,8 @@
 
 使用 `--offline` 启动时不能访问 GitHub，可改用[本地文件备份](storage-pricing.md#数据库备份)。
 
+v2 快照包含本机保留的历史和所有导入记录。恢复支持 v1 和 v2，但旧版无法读取 v2 备份。恢复后的请求都会标为已导入，`prune-history` 不会清理这些记录，也不会更改远端备份。
+
 ## 模块与数据流
 
 - `src/ghsync.js`：GitHub CLI 令牌检测（`createGhProbe` / `createGhRunner`）、零依赖 GitHub REST 客户端（内置 `fetch`，可注入 `fetchImpl` / `apiBase` 供测试），以及 `createGitHubBackup({ env, home, database, fetchImpl, now, offline })` 返回的 `status` / `configure` / `upload` / `restore`。

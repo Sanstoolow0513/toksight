@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl, readJson } from '../fsutils.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'kimi';
 export const label = 'Kimi Code';
@@ -18,7 +19,7 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // Kimi fields: inputOther (fresh input), output, inputCacheRead,
 // inputCacheCreation. Session metadata (id, cwd, title) lives in the
 // session's state.json; agents within a session share it.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const entries = [];
   const stateCache = new Map();
@@ -66,11 +67,15 @@ export async function collect({ env, home, roots } = {}) {
       }
       if (!o || o.type !== 'usage.record') return;
       const usage = o.usage;
-      if (!usage || typeof usage !== 'object') return;
+      if (!usageObject(usage, onInvalid)) return;
       const input = usage.inputOther ?? 0;
       const output = usage.output ?? 0;
       const cacheRead = usage.inputCacheRead ?? 0;
       const cacheWrite = usage.inputCacheCreation ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite)) {
+        onInvalid?.();
+        return;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) return;
       const time = typeof o.time === 'number' ? o.time : o.time ? Date.parse(o.time) : NaN;
       const request = requests.get(`${o.agentId ?? agentId}\0${o.usageScope ?? ''}`);
@@ -91,7 +96,7 @@ export async function collect({ env, home, roots } = {}) {
         directory,
         title,
       });
-    });
+    }, onInvalid).catch(err => warnings.push(`kimi: cannot read ${file} (${err.code || err.message})`));
   }
 
   return { entries, warnings: [...warnings, ...stateWarnings] };

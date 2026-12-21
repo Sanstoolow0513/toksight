@@ -2,6 +2,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { walkFiles, readJsonl, pathExists } from '../fsutils.js';
 import { openSqliteReadOnly } from './sqlite.js';
+import { identifyZcode } from '../usageidentity.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'zcode';
 export const label = 'ZCode';
@@ -19,24 +21,24 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // input_tokens counts the whole prompt with cache reads included (rollout
 // totalTokens = input + output + cacheWrite), so cache reads are subtracted
 // to emit fresh input like every other client.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const base = scanRoots[0];
   const warnings = [];
 
-  const dbEntries = await collectFromDb(base, warnings);
+  const dbEntries = await collectFromDb(base, warnings, onInvalid);
   if (dbEntries) return { entries: dbEntries, warnings };
 
-  const entries = await collectFromRollout(base, warnings);
+  const entries = await collectFromRollout(base, warnings, onInvalid);
   return { entries, warnings };
 }
 
-async function collectFromDb(base, warnings) {
+async function collectFromDb(base, warnings, onInvalid) {
   const dbPath = path.join(base, 'cli', 'db', 'db.sqlite');
   // A missing db just means ZCode never wrote one — fall back to rollout
   // silently; the warning fires only when the db exists but cannot be read
   // (locked, or Node without node:sqlite).
-  if (!(await pathExists(dbPath))) return null;
+  if (!(await pathExists(dbPath, warnings))) return null;
 
   let db;
   try {
@@ -69,8 +71,12 @@ async function collectFromDb(base, warnings) {
       const output = r.output_tokens ?? 0;
       const cacheRead = r.cache_read_input_tokens ?? 0;
       const cacheWrite = r.cache_creation_input_tokens ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite, r.reasoning_tokens ?? 0)) {
+        onInvalid?.();
+        continue;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) continue;
-      entries.push({
+      entries.push(identifyZcode({
         client: id,
         sessionId: r.session_id,
         model: r.model_id || 'unknown',
@@ -83,7 +89,7 @@ async function collectFromDb(base, warnings) {
         costUsd: null,
         directory: r.session_directory ?? null,
         title: r.session_title ?? null,
-      });
+      }, false));
     }
     return entries;
   } finally {
@@ -95,7 +101,7 @@ async function collectFromDb(base, warnings) {
   }
 }
 
-async function collectFromRollout(base, warnings) {
+async function collectFromRollout(base, warnings, onInvalid) {
   const dir = path.join(base, 'cli', 'rollout');
   const { files, warnings: walkWarnings } = await walkFiles(dir, { filter: (name) => name.endsWith('.jsonl') });
   warnings.push(...walkWarnings);
@@ -105,16 +111,20 @@ async function collectFromRollout(base, warnings) {
     await readJsonl(file, (o) => {
       if (!o || o.type !== 'model_io') return;
       const usage = o.response?.usage;
-      if (!usage) return;
+      if (!usageObject(usage, onInvalid)) return;
       const input = usage.inputTokens ?? 0;
       const output = usage.outputTokens ?? 0;
       const cacheRead = usage.cacheReadTokens ?? 0;
       const cacheWrite = usage.cacheWriteTokens ?? 0;
+      if (!validTokenCounts(input, output, cacheRead, cacheWrite)) {
+        onInvalid?.();
+        return;
+      }
       if (!input && !output && !cacheRead && !cacheWrite) return;
       // Contract: ms epoch or null; NaN from a malformed timestamp must not
       // leak past the date filters (see claude.js).
       const ts = o.completedAt ? Date.parse(o.completedAt) : o.startedAt ? Date.parse(o.startedAt) : null;
-      entries.push({
+      entries.push(identifyZcode({
         client: id,
         sessionId: o.sessionId || path.basename(file, '.jsonl'),
         model: o.model?.modelId || 'unknown',
@@ -128,8 +138,8 @@ async function collectFromRollout(base, warnings) {
         costUsd: null,
         directory: null,
         title: null,
-      });
-    });
+      }, true));
+    }, onInvalid).catch(err => warnings.push(`zcode: cannot read ${file} (${err.code || err.message})`));
   }
   return entries;
 }

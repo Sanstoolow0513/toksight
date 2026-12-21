@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { opendir, readdir, readFile } from 'node:fs/promises';
+import { opendir, readdir, readFile, stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -66,17 +66,18 @@ export async function walkFilesMany(roots, opts = {}) {
   return { files, warnings };
 }
 
-// Streams a JSONL file line by line; malformed lines yield `null` objects.
-export async function readJsonl(file, handler) {
+// Keep valid lines, but distinguish parse failures from an absent log. The
+// collection pipeline counts failures per client without storing the input.
+export async function readJsonl(file, handler, onInvalid) {
   const input = createReadStream(file);
   if (file.endsWith('.zst')) {
-    await pipeline(input, zstdFrameChunks, createZstdDecompress(), decoded => readJsonLines(decoded, handler));
+    await pipeline(input, zstdFrameChunks, createZstdDecompress(), decoded => readJsonLines(decoded, handler, onInvalid));
   } else {
-    await readJsonLines(input, handler);
+    await readJsonLines(input, handler, onInvalid);
   }
 }
 
-async function readJsonLines(input, handler) {
+async function readJsonLines(input, handler, onInvalid) {
   const rl = createInterface({ input, crlfDelay: Infinity });
   for await (const line of rl) {
     const trimmed = line.trim();
@@ -85,7 +86,7 @@ async function readJsonLines(input, handler) {
     try {
       obj = JSON.parse(trimmed);
     } catch {
-      obj = null;
+      onInvalid?.();
     }
     handler(obj);
   }
@@ -96,12 +97,12 @@ export async function readJson(file) {
   return JSON.parse(text);
 }
 
-export async function pathExists(p) {
+export async function pathExists(p, warnings) {
   try {
-    await opendir(p);
+    await stat(p);
     return true;
   } catch (err) {
-    if (err.code === 'ENOTDIR') return true;
+    if (err.code !== 'ENOENT') warnings?.push(`cannot inspect ${p} (${err.code || err.message})`);
     return false;
   }
 }

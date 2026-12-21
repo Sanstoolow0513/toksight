@@ -1,6 +1,8 @@
 import os from 'node:os';
+import { identifyReplay, identifyUsage } from '../usageidentity.js';
 import path from 'node:path';
 import { listDirectory, readJson, readJsonl, walkFiles } from '../fsutils.js';
+import { usageObject, validTokenCounts } from './fields.js';
 
 export const id = 'gemini';
 export const label = 'Gemini CLI';
@@ -12,7 +14,7 @@ export function sourceRoots({ env = process.env, home = os.homedir(), platform =
   return roots;
 }
 
-async function readSession(file, requests, imports) {
+async function readSession(file, requests, imports, onInvalid) {
   let sessionId = path.basename(file, path.extname(file));
   let directory = null;
   let importedAt = Infinity;
@@ -27,9 +29,13 @@ async function readSession(file, requests, imports) {
       if (Number.isSafeInteger(time)) importedAt = Math.min(importedAt, time);
       return;
     }
-    if (message?.type !== 'gemini' || typeof message.id !== 'string' || !message.id || !message.tokens) return;
+    if (message?.type !== 'gemini' || !usageObject(message.tokens, onInvalid)) return;
     const { input = 0, output = 0, cached = 0, tool = 0, thoughts = 0 } = message.tokens;
-    if (![input, output, cached, tool, thoughts].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input) return;
+    if (!validTokenCounts(input, output, cached, tool, thoughts) || cached > input ||
+        typeof message.id !== 'string' || !message.id) {
+      onInvalid?.();
+      return;
+    }
     if (!(input || output || tool || thoughts)) return;
     const time = Date.parse(message.timestamp);
     const model = typeof message.model === 'string' && message.model || 'unknown';
@@ -54,7 +60,7 @@ async function readSession(file, requests, imports) {
       recordMessage(record);
     }
   }
-  if (file.endsWith('.jsonl')) await readJsonl(file, readRecord);
+  if (file.endsWith('.jsonl')) await readJsonl(file, readRecord, onInvalid);
   else readRecord(await readJson(file));
 
   // Rewinds change the visible chat, but the earlier requests still incurred usage.
@@ -63,7 +69,7 @@ async function readSession(file, requests, imports) {
     const entry = {
       client: id, sessionId, directory, title: null, cacheWriteTokens: 0, costUsd: null, ...fields,
     };
-    requests.set(JSON.stringify([sessionId, messageId]), { identity, entry });
+    requests.set(JSON.stringify([sessionId, messageId]), { identity, entry: identifyUsage(entry, messageId) });
   }
 }
 
@@ -74,7 +80,7 @@ function resolveImports(requests, imports) {
   for (const { identity, entry } of requests.values()) {
     const importedAt = imports.get(entry.sessionId);
     if (importedAt === undefined || (entry.timestamp !== null && entry.timestamp > importedAt)) {
-      entries.push(entry);
+      entries.push(identifyReplay(entry, identity));
       if (imports.size) originals.add(identity);
       continue;
     }
@@ -85,12 +91,12 @@ function resolveImports(requests, imports) {
     }
   }
   for (const [identity, { entry }] of copies) {
-    if (!originals.has(identity)) entries.push(entry);
+    if (!originals.has(identity)) entries.push(identifyReplay(entry, identity, true));
   }
   return entries;
 }
 
-export async function collect({ env, home, platform, roots } = {}) {
+export async function collect({ env, home, platform, roots, onInvalid } = {}) {
   const requests = new Map();
   const imports = new Map();
   const warnings = [];
@@ -104,7 +110,7 @@ export async function collect({ env, home, platform, roots } = {}) {
         const main = path.dirname(file) === chats;
         if (main ? !path.basename(file).startsWith('session-') : !file.endsWith('.jsonl')) continue;
         try {
-          await readSession(file, requests, imports);
+          await readSession(file, requests, imports, onInvalid);
         } catch (err) {
           warnings.push(`gemini: cannot read ${file} (${err.code || err.message})`);
         }

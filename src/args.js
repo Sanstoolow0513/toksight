@@ -3,12 +3,12 @@
 // --today are otherwise midnight-racy in tests).
 //
 // Value options accept both forms: `--since 2026-08-01` and
-// `--since=2026-08-01`. Boolean flags ignore an attached `=` value.
+// `--since=2026-08-01`. The destructive --confirm flag forbids a value.
 
 import { resolveClientIds } from './clients/index.js';
 import { endOfDay, parseDateArg, startOfDay, startOfMonth, stepDay } from './dates.js';
 
-const COMMANDS = ['overview', 'daily', 'monthly', 'models', 'sessions', 'web', 'refresh', 'reset-prices', 'export-db', 'import-db', 'env', 'help'];
+const COMMANDS = ['overview', 'daily', 'monthly', 'models', 'sessions', 'web', 'refresh', 'prune-history', 'reset-prices', 'export-db', 'import-db', 'env', 'help'];
 
 export function parseArgs(argv, { now = Date.now() } = {}) {
   const opts = {
@@ -26,6 +26,7 @@ export function parseArgs(argv, { now = Date.now() } = {}) {
     apiOnly: false,
   };
   const positional = [];
+  let specifiedClient = false, specifiedTop = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -48,7 +49,11 @@ export function parseArgs(argv, { now = Date.now() } = {}) {
       case '--json': opts.json = true; break;
       case '--offline': opts.offline = true; break;
       case '--no-color': opts.noColor = true; break;
-      case '--client': opts.clients = resolveClientIds(next()); break;
+      case '--client': specifiedClient = true; opts.clients = resolveClientIds(next()); break;
+      case '--confirm':
+        if (inline != null) throw new Error('--confirm takes no value');
+        opts.confirm = true;
+        break;
       case '--since': opts.since = parseDateArg(next(), 'start'); break;
       case '--until': opts.until = parseDateArg(next(), 'end'); break;
       case '--today': opts.since = startOfDay(now); opts.until = endOfDay(now); break;
@@ -60,6 +65,7 @@ export function parseArgs(argv, { now = Date.now() } = {}) {
         break;
       }
       case '--top': {
+        specifiedTop = true;
         const v = parseInt(next(), 10);
         if (!Number.isFinite(v) || v < 1) throw new Error('invalid --top value');
         opts.top = v;
@@ -106,6 +112,12 @@ export function parseArgs(argv, { now = Date.now() } = {}) {
   }
   if (opts.command === 'reset-prices' && (opts.clients || opts.since != null || opts.until != null)) {
     throw new Error('price reset applies to the entire catalog; date and client filters are not supported');
+  }
+  if (opts.confirm && opts.command !== 'prune-history') throw new Error('--confirm is only for prune-history');
+  if (opts.command === 'prune-history') {
+    if (specifiedTop) throw new Error('--top does not limit prune-history; use --client, --since or --until');
+    if (specifiedClient && !opts.clients?.length) throw new Error('prune-history requires a non-empty client filter');
+    if (opts.since != null && opts.until != null && opts.since > opts.until) throw new Error('since must not be after until');
   }
   return opts;
 }
