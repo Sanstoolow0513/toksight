@@ -377,6 +377,9 @@ test('invalid private Codex metadata cannot be imported or used as a baseline', 
     { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [-1, 0, 0, 0] } },
     { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [1000, 500, 100, 100] } },
     { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [0, 0, 0, 0], raw: 1 } },
+    { total: [1000, 500, 100, 100], anchor: { time: 0, total: [0, 0, 0, 0] } },
+    { total: [1000, 500, 100, 100], from: 0, anchor: { time: 1, total: [0, 0, 0, 0] } },
+    { total: [1000, 500, 100, 100], from: 1, anchor: { time: 0, total: [1000, 500, 100, 100] } },
   ].entries()) {
     const file = path.join(source.home, 'invalid-' + i + '.sqlite');
     writeFileSync(file, bytes);
@@ -553,6 +556,124 @@ test('the last-only increment before a same-time repeated counter is counted onc
       assert.equal(db.importDatabase(one).duplicates, 3);
       assert.equal(db.importDatabase(two).duplicates, 3);
     }
+  }
+});
+
+test('a repeated first observation cannot overwrite or orphan a saved Codex interval', async t => {
+  const early = counter(0, null, 20), start = counter(1, 100);
+  const pending = counter(2, 150), tail = counter(3, 150);
+  const original = fixture(t);
+  original.write(segment(0), meta, turn, start, tail);
+  await original.web.refresh();
+  const backup = original.db.exportDatabase();
+  for (const imported of [false, true]) {
+    for (const before of [[], [early]]) {
+      const { ctx, db, web, write, check } = fixture(t);
+      if (imported) db.importDatabase(backup);
+      else {
+        write(segment(0), meta, turn, start, tail);
+        await web.refresh();
+      }
+      write(segment(0), meta, turn, ...before, pending, tail);
+      const verify = entries => assert.deepEqual(tokenCounts(entries), before.length ? [20, 50] : [50]);
+      await check(verify);
+      await check(verify);
+      assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+      verify(db.read().entries);
+      write(segment(0), meta, turn, ...before, tail);
+      await check(verify);
+      assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+    }
+  }
+});
+
+test('a same-sized request before the backup baseline cannot take protection from the real gap', async t => {
+  const early = counter(0, null, 20), start = counter(1, 100);
+  const gap = counter(2, 120);
+  for (const rest of [[counter(4, 150)], [counter(3, null, 30), counter(4, 180)]]) {
+    const source = fixture(t);
+    source.write(segment(0), meta, turn, start, ...rest);
+    await source.web.refresh();
+    const backup = source.db.exportDatabase();
+    assert.deepEqual(tokenCounts(source.db.read().entries), rest.length === 1 ? [50] : [30, 50]);
+    for (const importFirst of [true, false]) {
+      const { ctx, db, web, write, check, cli } = fixture(t);
+      if (importFirst) db.importDatabase(backup);
+      write(segment(0), meta, turn, early, gap, ...rest);
+      if (importFirst) {
+        const until = Date.parse(gap.timestamp);
+        assert.deepEqual(tokenCounts(await cli({ clients: ['codex'], since: until, until })), [20]);
+        assert.deepEqual(tokenCounts(await cli({ until })), [20, 20]);
+      }
+      await web.refresh();
+      if (!importFirst) db.importDatabase(backup);
+      const origins = () => readDatabaseBackup(db.exportDatabase()).rows
+        .map(r => [r.entry.timestamp, r.import_kind]).sort(([a], [b]) => a - b);
+      const local = [Date.parse(early.timestamp), null];
+      const later = rest.map(e => [Date.parse(e.timestamp), 'backup']);
+      // During a scan the pending gap can already use the restored
+      // starting counter. A backup contains only committed requests.
+      const restored = [Date.parse(gap.timestamp), 'backup'];
+      assert.deepEqual(origins(), importFirst ? [local, restored, ...later] : [local, ...later]);
+      // Both orders can now resolve the same first observation even
+      // before the log containing the original starting total returns.
+      const verify = entries => assert.deepEqual(tokenCounts(entries), rest.length === 1 ? [20, 20, 30] : [20, 20, 30, 30]);
+      await check(verify);
+      write(segment(0), meta, turn, early, start, gap, ...rest);
+      await check(verify);
+      const protectedRows = [restored, ...later];
+      assert.deepEqual(origins(), [local, ...protectedRows]);
+      write(segment(0), meta, turn);
+      await web.refresh();
+      assert.equal(pruneHistory({ confirm: true }, ctx).removed, 1);
+      assert.deepEqual(origins(), protectedRows);
+    }
+  }
+});
+
+test('a later last-only baseline cannot outweigh a narrower imported Codex interval', async t => {
+  const early = counter(0, 20, 20), start = counter(1, 100);
+  const increment = counter(2, null, 30), tail = counter(3, 160);
+  const source = fixture(t);
+  source.write(segment(0), meta, turn, start, tail);
+  await source.web.refresh();
+  const backup = source.db.exportDatabase();
+  for (const importFirst of [true, false]) {
+    const { ctx, db, web, write, check } = fixture(t);
+    if (importFirst) db.importDatabase(backup);
+    write(segment(0), meta, turn, early, increment, tail);
+    await web.refresh();
+    if (!importFirst) db.importDatabase(backup);
+    assert.deepEqual(tokenCounts(db.read().entries), [20, 30, 30]);
+    write(segment(0), meta, turn, early, start, increment, tail);
+    await check(entries => assert.deepEqual(tokenCounts(entries), [20, 30, 30, 80]));
+    write(segment(0), meta, turn);
+    await web.refresh();
+    assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 100);
+    assert.deepEqual(db.read().entries.map(e => e.timestamp).sort(),
+      [Date.parse(increment.timestamp), Date.parse(tail.timestamp)]);
+  }
+});
+
+test('a backup ending at the same total can cover a different set of increments', async t => {
+  const early = counter(0, 10, 10), start = counter(1, 30);
+  const b = counter(2, null, 30), c = counter(3, null, 40), tail = counter(4, 100);
+  const source = fixture(t);
+  source.write(segment(0), meta, turn, start, tail);
+  await source.web.refresh();
+  const backup = source.db.exportDatabase();
+  for (const importFirst of [true, false]) {
+    const { db, ctx, write, web, check } = fixture(t);
+    if (importFirst) db.importDatabase(backup);
+    write(segment(0), meta, turn, early, b, c, tail);
+    await web.refresh();
+    if (!importFirst) db.importDatabase(backup);
+    write(segment(0), meta, turn, early, start, b, c, tail);
+    await check(entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30, 40]));
+    write(segment(0), meta, turn);
+    await web.refresh();
+    assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 30);
+    assert.deepEqual(tokenCounts(db.read().entries), [30, 40]);
   }
 });
 

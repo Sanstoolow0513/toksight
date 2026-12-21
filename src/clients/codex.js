@@ -99,11 +99,15 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
   for (const event of events) {
     const { time, model, directory, providerId, total, last, cumulative, current } = event;
     const baseline = previous;
-    if (cumulative) previous = event;
-    else if (baseline) previous = { time, cumulative: addCounters(baseline.cumulative, current) };
-    // A segment may start with a cumulative-only snapshot. Only history
-    // reconciliation can tell whether its predecessor is already saved.
-    const pending = !current && !baseline;
+    // A counter with no known predecessor, including each repetition of
+    // it, can still identify a saved charge. Keep those observations for
+    // reconciliation without inventing a request for the first total.
+    const pending = !current && (!baseline || (baseline.pending && compareCounters(cumulative, baseline.cumulative) === 0));
+    if (cumulative) previous = { time, cumulative, pending };
+    else if (baseline) previous = {
+      time, cumulative: addCounters(baseline.cumulative, current),
+      anchor: baseline.anchor ?? { time: baseline.time, total: baseline.cumulative },
+    };
     if (pending && (!includeBaselines || time == null)) continue;
     const tokens = pending ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }
       : current ? tokenFields(current) : tokenFields(cumulative, baseline.cumulative);
@@ -135,7 +139,7 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
       title: null,
     };
     if (time != null) identifyReplay(entry, [sessionId, time, snapshotKey(total), snapshotKey(last)]);
-    rememberCounters(entry, cumulative, current ? undefined : pending ? null : baseline.time ?? undefined);
+    rememberCounters(entry, cumulative, current ? undefined : pending ? null : baseline.time ?? undefined, baseline?.anchor);
     if (!cumulative && previous) previous.increment = entry;
     entries.push(entry);
   }

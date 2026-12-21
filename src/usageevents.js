@@ -82,17 +82,27 @@ function reportScope(filters) {
     parts.push('SELECT event_id FROM usage_sources WHERE source_key IN (SELECT value FROM json_each(?))');
     args.push(JSON.stringify(filters.sourceKeys));
   }
-  // An in-range cumulative delta (live or archived) can depend on several
-  // earlier last-only increments. Only expand threads with such a delta.
-  if (filters.since != null && filters.codexSessions) {
+  // A cumulative delta can need earlier increments or a baseline saved
+  // only in a later difference that crosses the end of the report.
+  if (filters.codexSessions) {
+    const outside = [];
+    if (filters.since != null) {
+      outside.push('e.timestamp < ?');
+      args.push(filters.since);
+    }
+    if (filters.until != null) {
+      outside.push(`(e.timestamp > ? AND (COALESCE(json_extract(e.extra_json, '$.codexCounters.anchor.time'),
+        json_extract(e.extra_json, '$.codexCounters.from')) <= ? OR json_extract(e.extra_json, '$.codexCounters.backupStart.time') <= ?))`);
+      args.push(filters.until, filters.until, filters.until);
+    }
     parts.push(`SELECT e.id FROM usage_events e JOIN usage_sessions t ON t.id = e.session_ref
-      WHERE e.client = 'codex' AND e.timestamp < ? AND t.session_id IN (
+      WHERE e.client = 'codex' AND (${outside.join(' OR ')}) AND t.session_id IN (
         SELECT value FROM json_each(?)
         UNION ALL
         SELECT t.session_id FROM usage_events e JOIN usage_sessions t ON t.id = e.session_ref
         WHERE e.client = 'codex' AND ${selection.where} AND json_type(e.extra_json, '$.codexCounters.from') = 'integer'
       )`);
-    args.push(filters.since, JSON.stringify(filters.codexSessions), ...selection.args);
+    args.push(JSON.stringify(filters.codexSessions), ...selection.args);
   }
   return { where: 'e.id IN (' + parts.join(' UNION ALL ') + ')', args };
 }

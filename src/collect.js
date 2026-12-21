@@ -85,16 +85,16 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
     const filters = reportOnly ? { clients: opts.clients, since: opts.since, until: opts.until } : {};
     if (filters.since != null || filters.until != null) {
       filters.sourceKeys = [];
-      const earlier = new Set();
+      const counterSessions = new Set();
       for (const client of perClient) {
         for (const entry of filterEntries(client.entries, opts).entries) {
           const key = sourceKey(entry);
           if (key) filters.sourceKeys.push(key);
           const from = codexCounters(entry)?.from;
-          if (filters.since != null && from !== undefined) earlier.add(entry.sessionId);
+          if (from !== undefined) counterSessions.add(entry.sessionId);
         }
       }
-      if (!opts.clients || opts.clients.includes('codex')) filters.codexSessions = [...earlier];
+      if (!opts.clients || opts.clients.includes('codex')) filters.codexSessions = [...counterSessions];
     }
     for (const row of readStoredUsage(databasePath({ env, home }), warnings, filters)) {
       if (!stored.has(row.entry.client)) stored.set(row.entry.client, []);
