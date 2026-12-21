@@ -48,7 +48,9 @@ Estimates use current model prices, not the amounts billed in the CSV. The refer
 
 Click **Refresh** or run `toksight refresh` to save new usage. Saved requests stay in reports even if the agent deletes its logs. Ordinary terminal reports combine live logs with saved history without writing usage to the database.
 
-Run `toksight prune-history` to preview local requests missing from the last successful scan. You can narrow the preview with `--client`, `--since` and `--until`. Repeat the same command with `--confirm` to delete the matching history. Current requests, CSV and backup imports, and agents whose most recent scan was incomplete are protected. This never modifies agent files.
+Run `toksight prune-history` to preview local requests missing from the last successful scan. You can narrow the preview with `--client`, `--since` and `--until`. Repeat the same command with `--confirm` to delete the matching history. Current requests and CSV or backup imports are protected. If a scan encounters unreadable files or malformed records, it saves valid requests but suspends cleanup for that agent until the next successful refresh. This never modifies agent files.
+
+Codex reports use saved cumulative counters to account for gaps between log segments. When ZCode switches between its database and rollout logs, matching requests retain their reasoning token counts. Restoring multiple backups of a streamed Claude response keeps the largest imported snapshot without replacing local corrections.
 
 The first writable open of a v1 database saves a standalone copy under `backups/before-v2-*.sqlite` next to `usage.sqlite` before migrating. Keep that copy if you need the older version. v2 can import both v1 and v2 backups; older versions cannot read v2.
 

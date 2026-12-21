@@ -18,7 +18,7 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // Kimi fields: inputOther (fresh input), output, inputCacheRead,
 // inputCacheCreation. Session metadata (id, cwd, title) lives in the
 // session's state.json; agents within a session share it.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const entries = [];
   const stateCache = new Map();
@@ -91,7 +91,7 @@ export async function collect({ env, home, roots } = {}) {
         directory,
         title,
       });
-    });
+    }, onInvalid).catch(err => warnings.push(`kimi: cannot read ${file} (${err.code || err.message})`));
   }
 
   return { entries, warnings: [...warnings, ...stateWarnings] };

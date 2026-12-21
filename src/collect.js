@@ -11,6 +11,7 @@ import { priceEnabled } from './priceselection.js';
 import { databasePath } from './database.js';
 import { readStoredUsage, readStoredPriceFor } from './usageimports.js';
 import { mergeLiveRows, sourceKey, usageRows } from './usageidentity.js';
+import { codexCounters } from './codexcounters.js';
 import { validateUsage } from './dbtransfer.js';
 import { bindProvider, readProviderBindings } from './providerbindings.js';
 
@@ -36,7 +37,13 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
   // registry with process defaults.
   const rootsById = new Map(ids.map((id) => [id, clients[id].sourceRoots({ env, home })]));
   const results = await Promise.allSettled(
-    ids.map((id) => clients[id].collect({ env, home, roots: rootsById.get(id) })),
+    ids.map(async (id) => {
+      let invalid = 0;
+      const result = await clients[id].collect({
+        env, home, roots: rootsById.get(id), includeBaselines: true, onInvalid: () => { invalid++; },
+      });
+      return { ...result, invalid };
+    }),
   );
 
   const perClient = [];
@@ -48,7 +55,7 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
     if (r.status === 'fulfilled') {
       problems = [...r.value.warnings];
       const seen = new Set();
-      let invalid = 0;
+      let invalid = r.value.invalid;
       for (const entry of r.value.entries) {
         try {
           validateUsage(entry, entry.costUsd == null ? 0 : 1);
@@ -59,7 +66,7 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
           entries.push(entry);
         } catch { invalid++; }
       }
-      if (invalid) problems.push(`${id}: skipped ${invalid} invalid usage records`);
+      if (invalid) problems.push(`${id}: skipped ${invalid} invalid record${invalid === 1 ? '' : 's'}`);
     } else {
       const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
       problems.push(`${id}: collection failed (${reason})`);
@@ -78,12 +85,16 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
     const filters = reportOnly ? { clients: opts.clients, since: opts.since, until: opts.until } : {};
     if (filters.since != null || filters.until != null) {
       filters.sourceKeys = [];
+      const earlier = new Set();
       for (const client of perClient) {
         for (const entry of filterEntries(client.entries, opts).entries) {
           const key = sourceKey(entry);
           if (key) filters.sourceKeys.push(key);
+          const from = codexCounters(entry)?.from;
+          if (opts.since != null && (from === null || from < opts.since)) earlier.add(entry.sessionId);
         }
       }
+      filters.codexSessions = [...earlier];
     }
     for (const row of readStoredUsage(databasePath({ env, home }), warnings, filters)) {
       if (!stored.has(row.entry.client)) stored.set(row.entry.client, []);
@@ -99,6 +110,9 @@ export async function collectAll(opts, { env = process.env, home = os.homedir(),
         if (priceEnabled(row.price, savedPriceFor.selectedSources)) fallbacks.set(entry, row.price);
         return entry;
       });
+    } else if (id === 'codex') {
+      // Keep provisional counters in scans for the transaction, never in reports.
+      client.entries = entries.filter(entry => codexCounters(entry)?.from !== null);
     }
     // Loop, not spread: `all.push(...entries)` hits the ~65k argument limit
     // on machines with very large histories.

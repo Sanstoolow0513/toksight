@@ -8,8 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { computeCost, configDir } from './pricing.js';
 import { createPriceLookup, decodePriceRecord, encodePriceMetadata, priceModelKey, storedPriceFor } from './pricecatalog.js';
-import { reconcileUsage, usageRows } from './usageidentity.js';
-import { applyScan, eventWriter, readEventRows, storedIdentities, SCHEMA_VERSION } from './usageevents.js';
+import { usageRows } from './usageidentity.js';
+import { applyScan, eventWriter, readEventRows, reconcileEvents, SCHEMA_VERSION } from './usageevents.js';
 import { installSchema } from './dbupgrade.js';
 import { clients } from './clients/index.js';
 import { parseXaiCsv } from './clients/xai.js';
@@ -318,17 +318,17 @@ export function createUsageDatabase({ file, env, home } = {}) {
       localPrices.import(backup.history ?? []);
       const write = eventWriter(db);
       const importedClients = [...new Set(backup.rows.map(row => row.entry.client))];
-      const { matches } = reconcileUsage(storedIdentities(db, importedClients), backup.rows);
-      for (const { row, prior: previous, fingerprint } of matches) {
+      const { matches } = reconcileEvents(db, write, importedClients, backup.rows, { importing: true });
+      for (const { row, prior: previous, fingerprint, keepExisting } of matches) {
         if (!previous) imported++;
-        else if (row.reported_cost && !previous.reported_cost) updated++;
+        else if (!keepExisting || (row.reported_cost && !previous.reported_cost)) updated++;
         else duplicates++;
         const { entry } = row;
         const rate = entry.client === 'xai' ? null :
           row.price ?? backupLookup(entry.model, entry.client, entry) ?? backupPrices.get(entry.model) ?? null;
         // An imported backup is not evidence that its logs exist on this device.
         write({ ...row, fingerprint, local_state: null, import_kind: entry.client === 'xai' ? 'xai' : 'backup',
-          price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous, true);
+          price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous, keepExisting);
         if (row.entry.timestamp != null) latestAt = Math.max(latestAt ?? row.entry.timestamp, row.entry.timestamp);
       }
       // Existing rates win conflicts; missing first-party rates travel with

@@ -13,7 +13,7 @@ export function sourceRoots({ env = process.env, home = os.homedir(), platform =
   return roots;
 }
 
-async function readSession(file, requests, imports) {
+async function readSession(file, requests, imports, onInvalid) {
   let sessionId = path.basename(file, path.extname(file));
   let directory = null;
   let importedAt = Infinity;
@@ -30,7 +30,10 @@ async function readSession(file, requests, imports) {
     }
     if (message?.type !== 'gemini' || typeof message.id !== 'string' || !message.id || !message.tokens) return;
     const { input = 0, output = 0, cached = 0, tool = 0, thoughts = 0 } = message.tokens;
-    if (![input, output, cached, tool, thoughts].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input) return;
+    if (![input, output, cached, tool, thoughts].every(n => Number.isSafeInteger(n) && n >= 0) || cached > input) {
+      onInvalid?.();
+      return;
+    }
     if (!(input || output || tool || thoughts)) return;
     const time = Date.parse(message.timestamp);
     const model = typeof message.model === 'string' && message.model || 'unknown';
@@ -55,7 +58,7 @@ async function readSession(file, requests, imports) {
       recordMessage(record);
     }
   }
-  if (file.endsWith('.jsonl')) await readJsonl(file, readRecord);
+  if (file.endsWith('.jsonl')) await readJsonl(file, readRecord, onInvalid);
   else readRecord(await readJson(file));
 
   // Rewinds change the visible chat, but the earlier requests still incurred usage.
@@ -91,7 +94,7 @@ function resolveImports(requests, imports) {
   return entries;
 }
 
-export async function collect({ env, home, platform, roots } = {}) {
+export async function collect({ env, home, platform, roots, onInvalid } = {}) {
   const requests = new Map();
   const imports = new Map();
   const warnings = [];
@@ -105,7 +108,7 @@ export async function collect({ env, home, platform, roots } = {}) {
         const main = path.dirname(file) === chats;
         if (main ? !path.basename(file).startsWith('session-') : !file.endsWith('.jsonl')) continue;
         try {
-          await readSession(file, requests, imports);
+          await readSession(file, requests, imports, onInvalid);
         } catch (err) {
           warnings.push(`gemini: cannot read ${file} (${err.code || err.message})`);
         }

@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { walkFilesMany, readJsonl } from '../fsutils.js';
 import { identifyReplay } from '../usageidentity.js';
+import { counters, rememberCounters, tokenFields } from '../codexcounters.js';
 
 export const id = 'codex';
 export const label = 'Codex CLI';
@@ -13,7 +14,7 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 
 const rolloutThread = /^rollout-.*-([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
 
-async function readRollout(file) {
+async function readRollout(file, onInvalid) {
   const basename = path.basename(file).replace(/\.jsonl(?:\.zst)?$/, '');
   const fileId = rolloutThread.exec(basename)?.[1].toLowerCase();
   let sessionId = fileId;
@@ -42,13 +43,18 @@ async function readRollout(file) {
       const total = info?.total_token_usage;
       const last = info?.last_token_usage;
       if (!total && !last) return;
+      const cumulative = counters(total), current = counters(last);
+      if ((total && !cumulative) || (last && !current)) {
+        onInvalid?.();
+        return;
+      }
       const time = o.timestamp ? Date.parse(o.timestamp) : null;
       events.push({
         time: Number.isFinite(time) ? time : null, rawTime: o.timestamp,
-        model, directory, providerId, total, last,
+        model, directory, providerId, total, last, cumulative, current,
       });
     }
-  });
+  }, onInvalid);
   return { sessionId: sessionId ?? basename, events };
 }
 
@@ -85,45 +91,45 @@ function mergeSegments(segments) {
   return events.sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity));
 }
 
-function appendUsage(entries, sessionId, events) {
+function appendUsage(entries, sessionId, events, includeBaselines) {
   let previous;
-  for (const { time, model, directory, providerId, total, last } of events) {
+  for (const event of events) {
+    const { time, model, directory, providerId, total, last, cumulative, current } = event;
     const baseline = previous;
-    if (total) previous = total;
-    if (!last && !baseline) continue;
-    const delta = key => last ? (last[key] ?? 0) : (total[key] ?? 0) - (baseline[key] ?? 0);
-    const input = delta('input_tokens');
-    const cached = delta('cached_input_tokens');
-    const output = delta('output_tokens');
-    if (input <= 0 && output <= 0 && cached <= 0) continue;
+    if (cumulative) previous = event;
+    // A segment may start with a cumulative-only snapshot. Only history
+    // reconciliation can tell whether its predecessor is already saved.
+    const pending = !current && !baseline;
+    if (pending && (!includeBaselines || time == null)) continue;
+    const tokens = pending ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }
+      : current ? tokenFields(current) : tokenFields(cumulative, baseline.cumulative);
+    if (!tokens) continue;
     const entry = {
       client: id,
       sessionId,
       model: model ?? 'unknown',
       ...(providerId ? { providerId } : {}),
       timestamp: time,
-      inputTokens: Math.max(0, input - cached),
-      outputTokens: Math.max(0, output),
-      reasoningTokens: Math.max(0, delta('reasoning_output_tokens')),
-      cacheReadTokens: Math.max(0, cached),
+      ...tokens,
       cacheWriteTokens: 0,
       costUsd: null,
       directory,
       title: null,
     };
-    if (time != null && total) identifyReplay(entry, [sessionId, time, snapshotKey(total), snapshotKey(last)]);
+    if (time != null) identifyReplay(entry, [sessionId, time, snapshotKey(total), snapshotKey(last)]);
+    rememberCounters(entry, cumulative, current ? undefined : pending ? null : baseline.time ?? undefined);
     entries.push(entry);
   }
 }
 
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid, includeBaselines = false } = {}) {
   const { files, warnings } = await walkFilesMany(roots ?? sourceRoots({ env, home }), {
     filter: name => /\.jsonl(?:\.zst)?$/.test(name),
   });
   const threads = new Map();
   for (const file of files) {
     try {
-      const { sessionId, events } = await readRollout(file);
+      const { sessionId, events } = await readRollout(file, onInvalid);
       if (!threads.has(sessionId)) threads.set(sessionId, []);
       threads.get(sessionId).push(events);
     } catch (err) {
@@ -132,7 +138,7 @@ export async function collect({ env, home, roots } = {}) {
   }
   const entries = [];
   for (const [sessionId, segments] of threads) {
-    appendUsage(entries, sessionId, mergeSegments(segments));
+    appendUsage(entries, sessionId, mergeSegments(segments), includeBaselines);
   }
   return { entries, warnings };
 }

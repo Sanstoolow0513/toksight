@@ -17,7 +17,7 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // repeat per message id (one line per content block, or a streaming partial
 // followed by the final snapshot) — dedupe by message id, keeping the snapshot
 // with the largest usage so partials never undercount.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const entries = [];
   const seen = new Map(); // dedupe key -> index of the kept entry
@@ -76,7 +76,7 @@ export async function collect({ env, home, roots } = {}) {
         seen.set(key, entries.length);
       }
       entries.push(entry);
-    });
+    }, onInvalid).catch(err => warnings.push(`claude: cannot read ${file} (${err.code || err.message})`));
   }
 
   return { entries, warnings };

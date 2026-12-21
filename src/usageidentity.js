@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { codexCounters, reconcileCounters } from './codexcounters.js';
 
 // Source IDs identify successive versions of a request. Keep the opaque hash
 // separate from public usage fields and from the portable v1 fingerprint.
@@ -36,6 +38,25 @@ export function usageIdentity(entry) {
   ]);
 }
 
+// The rollout omits the reasoning subset of output. Keep the full portable
+// fingerprint, and match on the four billable counters only across layouts.
+export function zcodeReplayKey(entry, rollout) {
+  return (rollout ? 'zcode-rollout:' : 'zcode:') + usageIdentity({ ...entry, reasoningTokens: 0 });
+}
+
+export function identifyZcode(entry, rollout) {
+  replayKeys.set(entry, zcodeReplayKey(entry, rollout));
+  return entry;
+}
+
+function replayKey(row) {
+  if (row.replay_key || row.entry.client !== 'zcode') return row.replay_key;
+  // v1 did not tag layouts. Non-zero reasoning and session metadata only
+  // came from SQLite; an older rollout has neither.
+  const { reasoningTokens, directory, title } = row.entry;
+  return zcodeReplayKey(row.entry, !reasoningTokens && directory == null && title == null);
+}
+
 export function usageRows(rows) {
   const counts = new Map();
   return rows.map((row) => {
@@ -46,6 +67,7 @@ export function usageRows(rows) {
     counts.set(identity, occurrence + 1);
     return { ...row, entry, source_key: row.source_key ?? sourceKey(entry),
       replay_key: row.replay_key ?? replayKeys.get(entry) ?? null,
+      codex: row.codex ?? codexCounters(entry),
       fingerprint: identity + ':' + occurrence };
   });
 }
@@ -66,16 +88,76 @@ export function mergeLegacyRows(local, imported) {
 
 const totalTokens = (entry) => entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheWriteTokens;
 
+function codexMeasurement(row, prior) {
+  // Never widen the interval after pruning or rotating its predecessor.
+  const old = prior.codex?.from, next = row.codex?.from;
+  if (!row.codex || next === null || (old != null && (next == null || old > next))) return prior;
+  // Early v2 archives had the raw replay identity but no checkpoint. For
+  // that same cumulative snapshot the smaller delta covers less overlap.
+  if (old == null && next != null && row.replay_key === prior.replay_key &&
+      totalTokens(prior.entry) < totalTokens(row.entry)) return prior;
+  return row;
+}
+
+function mergeReplay(row, prior, importing) {
+  // Prefer SQLite across ZCode layouts, but accept refreshed metadata in
+  // the same layout. Either Codex segment can lack session or turn headers.
+  const isCodex = row.entry.client === 'codex';
+  const wasDb = replayKey(prior)?.startsWith('zcode:');
+  const isDb = replayKey(row)?.startsWith('zcode:');
+  const keepContext = !isCodex && wasDb !== isDb ? wasDb : importing;
+  const primary = keepContext ? prior : row;
+  const first = primary.entry, other = keepContext ? row.entry : prior.entry;
+  const measurement = isCodex ? codexMeasurement(row, prior) : primary;
+  const providerId = first.providerId ?? other.providerId;
+  const model = first.model === 'unknown' ? other.model : first.model;
+  const keepCost = importing && (prior.reported_cost || !row.reported_cost);
+  const entry = {
+    ...measurement.entry, model, costUsd: keepCost ? prior.entry.costUsd : row.entry.costUsd,
+    directory: first.directory ?? other.directory, title: first.title ?? other.title,
+    ...(providerId != null ? { providerId } : {}),
+  };
+  return {
+    ...row, entry, codex: measurement.codex,
+    fingerprint: model === measurement.entry.model ? measurement.fingerprint : null,
+    replay_key: isCodex ? row.replay_key ?? prior.replay_key : replayKey(primary),
+    ...(model !== row.entry.model ? { price: null, price_json: 'null' } : {}),
+  };
+}
+
+function selectObservation(match, importing) {
+  const { row, prior } = match;
+  if (!prior) return;
+  match.keepExisting = importing;
+  if (row.entry.client === 'claude' && row.source_key && row.source_key === prior.source_key) {
+    // A backup may complete an earlier imported streaming partial, but
+    // must not replace corrected observations from this machine.
+    const growth = totalTokens(row.entry) - totalTokens(prior.entry);
+    match.keepExisting = importing ? Boolean(prior.local_state) || growth <= 0 : growth < 0;
+  } else if (row.entry.client === 'zcode' || row.entry.client === 'codex') {
+    match.row = mergeReplay(row, prior, importing);
+    match.keepExisting = importing && isDeepStrictEqual(match.row.entry, prior.entry) &&
+      isDeepStrictEqual(match.row.codex, prior.codex) && match.row.replay_key === prior.replay_key;
+  } else if (row.replay_key?.startsWith('gemini-copy:') && prior.replay_key?.startsWith('gemini:')) {
+    match.keepExisting = true;
+  }
+}
+
+// A native ID or a Codex snapshot is stronger evidence than the normalized
+// counters. Older records with neither may still match by fingerprint.
+const hasIdentity = row => row.source_key || (row.entry.client === 'codex' && row.replay_key);
+
 // Reserve native matches first. A truncated log may contain only the second
 // of two identical requests. Never use a content match to steal its sibling.
-export function reconcileUsage(stored, incoming) {
+export function reconcileUsage(stored, incoming, { importing = false } = {}) {
   const byKey = new Map(), byId = new Map(), used = new Set();
   const groups = new Map(), replays = new Map();
   for (const row of stored) {
     if (row.source_key) byKey.set(row.source_key, row);
-    if (row.replay_key) {
-      if (!replays.has(row.replay_key)) replays.set(row.replay_key, []);
-      replays.get(row.replay_key).push(row);
+    const key = replayKey(row);
+    if (key) {
+      if (!replays.has(key)) replays.set(key, []);
+      replays.get(key).push(row);
     }
     byId.set(row.fingerprint, row);
     const base = row.fingerprint.split(':')[0];
@@ -92,65 +174,72 @@ export function reconcileUsage(stored, incoming) {
     }
     return null;
   }
-  const matches = incoming.map((row) => {
-    const prior = row.source_key && byKey.get(row.source_key);
+  let matches = incoming.map((row) => {
+    const prior = row.entry.client === 'codex' && row.replay_key ? takeReplay(row.replay_key)
+      : row.source_key && byKey.get(row.source_key);
     if (prior) {
       if (used.has(prior)) throw new Error('Duplicate native usage identity');
       used.add(prior);
     }
-    // Claude can leave only an earlier streaming partial when logs rotate.
-    // Apply the collector's largest-observation rule across scans, too.
-    const keepExisting = Boolean(prior && row.entry.client === 'claude' &&
-      (prior.total_tokens ?? totalTokens(prior.entry)) > totalTokens(row.entry));
-    return { row, prior: prior || null, fingerprint: row.fingerprint, keepExisting };
+    return { row, prior: prior || null, keepExisting: false };
   });
-  const assigned = new Set(byId.keys()), next = new Map();
   for (const match of matches) {
     const { row } = match;
     const base = row.fingerprint.split(':')[0];
     if (!match.prior) {
-      const eligible = (r) => r && !used.has(r) && (!r.source_key || !row.source_key);
+      const eligible = (r) => r && !used.has(r) && (!hasIdentity(r) || !hasIdentity(row));
       const exact = byId.get(row.fingerprint);
       if (eligible(exact)) match.prior = exact;
       else {
         // Advance each search only once through a group, even for long runs
         // of identical, timestamp-less requests with different source IDs.
-        const group = groups.get(base), index = row.source_key ? 'unkeyed' : 'any';
+        const group = groups.get(base), index = hasIdentity(row) ? 'unkeyed' : 'any';
         while (group && group[index] < group.rows.length) {
           const candidate = group.rows[group[index]++];
           if (eligible(candidate)) { match.prior = candidate; break; }
         }
       }
-      if (!match.prior && row.replay_key) {
-        const key = row.replay_key;
-        // Two independent Gemini sessions may use the exact same message
-        // ID and counters. Cross sessions only for a marked import copy.
-        if (key.startsWith('gemini-copy:')) match.prior = takeReplay(key.replace('-copy:', ':')) ?? takeReplay(key);
-        else if (key.startsWith('gemini:')) match.prior = takeReplay(key.replace(':', '-copy:'));
-        else match.prior = takeReplay(key);
-        if (match.prior) {
-          const knownModel = match.prior.entry?.model ?? match.prior.model;
-          match.keepExisting = (key.startsWith('gemini-copy:') && match.prior.replay_key.startsWith('gemini:')) ||
-            (row.entry.client === 'codex' && row.entry.model === 'unknown' && knownModel !== 'unknown');
-        }
-      }
       if (match.prior) used.add(match.prior);
     }
-    if (match.prior && match.prior.fingerprint.split(':')[0] === base) {
+  }
+  // Only relax identity across layouts / imported copies once all exact
+  // occurrences have been reserved. Independent Gemini originals stay separate.
+  for (const match of matches) {
+    if (!match.prior) {
+      const key = replayKey(match.row);
+      if (key?.startsWith('gemini-copy:')) match.prior = takeReplay(key.replace('-copy:', ':')) ?? takeReplay(key);
+      else if (key?.startsWith('gemini:')) match.prior = takeReplay(key.replace(':', '-copy:'));
+      else if (key?.startsWith('zcode-rollout:')) match.prior = takeReplay(key.replace('-rollout:', ':'));
+      else if (key?.startsWith('zcode:')) match.prior = takeReplay(key.replace(':', '-rollout:'));
+      if (match.prior) used.add(match.prior);
+    }
+    selectObservation(match, importing);
+  }
+  const corrections = reconcileCounters(matches, stored, used);
+  const missing = stored.filter(row => !used.has(row));
+  matches = matches.filter(match => match.row.codex?.from !== null);
+  const assigned = new Set(byId.keys()), next = new Map();
+  function assignFingerprint(match) {
+    const { row } = match;
+    const fingerprint = row.fingerprint ?? usageIdentity(row.entry) + ':0';
+    const base = fingerprint.split(':')[0];
+    if (match.prior && (match.keepExisting || match.prior.fingerprint.split(':')[0] === base)) {
       match.fingerprint = match.prior.fingerprint;
-    } else if (assigned.has(row.fingerprint)) {
+    } else if (assigned.has(fingerprint)) {
       let occurrence = next.get(base) ?? 0;
       while (assigned.has(base + ':' + occurrence)) occurrence++;
       match.fingerprint = base + ':' + occurrence;
       next.set(base, occurrence + 1);
-    }
+    } else match.fingerprint = fingerprint;
     assigned.add(match.fingerprint);
   }
-  return { matches, missing: stored.filter((row) => !used.has(row)) };
+  for (const match of matches) assignFingerprint(match);
+  for (const correction of corrections) assignFingerprint(correction);
+  return { matches, missing, corrections };
 }
 
 export function mergeLiveRows(stored, incoming) {
-  const { matches, missing } = reconcileUsage(stored, incoming);
+  const { matches, missing, corrections } = reconcileUsage(stored, incoming);
   const merged = matches.map(({ prior, row, keepExisting }) => {
     if (keepExisting) return prior;
     const retainCost = prior?.reported_cost && !row.reported_cost;
@@ -159,5 +248,6 @@ export function mergeLiveRows(stored, incoming) {
       entry: { ...row.entry, costUsd: prior.entry.costUsd }, reported_cost: 1,
     } : {}) };
   });
-  return merged.concat(missing);
+  const revised = new Map(corrections.map(({ prior, row }) => [prior, row]));
+  return merged.concat(missing.map(row => revised.get(row) ?? row));
 }

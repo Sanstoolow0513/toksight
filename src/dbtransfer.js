@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { clients } from './clients/index.js';
-import { mergeLegacyRows, usageIdentity, usageRows, xaiFingerprint } from './usageidentity.js';
+import { mergeLegacyRows, usageIdentity, usageRows, xaiFingerprint, zcodeReplayKey } from './usageidentity.js';
 import { EVENT_TABLES, readEventRows, SCHEMA_VERSION } from './usageevents.js';
 import { decodePriceRecord } from './pricecatalog.js';
 import { validContextTiers } from './contextpricing.js';
@@ -125,7 +125,9 @@ function readV2Usage(db, meta, tables) {
     if (replay_key != null) {
       check(typeof replay_key === 'string' && (
         (entry.client === 'gemini' && source_key && /^gemini(?:-copy)?:[a-f0-9]{64}$/.test(replay_key)) ||
-        (entry.client === 'codex' && /^codex:[a-f0-9]{64}$/.test(replay_key))), 'invalid usage replay identity');
+        (entry.client === 'codex' && /^codex:[a-f0-9]{64}$/.test(replay_key)) ||
+        (entry.client === 'zcode' && (replay_key === zcodeReplayKey(entry, false) ||
+          (entry.reasoningTokens === 0 && replay_key === zcodeReplayKey(entry, true))))), 'invalid usage replay identity');
     }
     if (!rates.has(row.price)) {
       const valid = priceEnabled(row.price, PRICE_SOURCES) ? price(row.price) : null;

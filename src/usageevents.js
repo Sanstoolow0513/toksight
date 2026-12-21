@@ -1,6 +1,7 @@
 // One physical request, one source state. A request can be both imported and
 // local; only a successful scan can move a missing local request into history.
 import { reconcileUsage } from './usageidentity.js';
+import { validCounters } from './codexcounters.js';
 import { sqliteRows } from './sqliterows.js';
 
 export const SCHEMA_VERSION = 2;
@@ -81,6 +82,13 @@ function reportScope(filters) {
     parts.push('SELECT event_id FROM usage_sources WHERE source_key IN (SELECT value FROM json_each(?))');
     args.push(JSON.stringify(filters.sourceKeys));
   }
+  // A cumulative delta can straddle the start of the report. Pull in the
+  // predecessor checkpoints for just those threads, then filter after merging.
+  if (filters.codexSessions?.length) {
+    parts.push(`SELECT e.id FROM usage_events e JOIN usage_sessions t ON t.id = e.session_ref
+      WHERE e.client = 'codex' AND e.timestamp < ? AND t.session_id IN (SELECT value FROM json_each(?))`);
+    args.push(filters.since, JSON.stringify(filters.codexSessions));
+  }
   return { where: 'e.id IN (' + parts.join(' UNION ALL ') + ')', args };
 }
 
@@ -102,14 +110,21 @@ export function readEventRows(db, filters = {}) {
       inputTokens: r.input_tokens, outputTokens: r.output_tokens, reasoningTokens: r.reasoning_tokens,
       cacheReadTokens: r.cache_read_tokens, cacheWriteTokens: r.cache_write_tokens, costUsd: r.cost_usd,
     };
+    let codex;
     if (r.extra_json != null) {
       const extra = JSON.parse(r.extra_json);
       if (!extra || typeof extra !== 'object' || Array.isArray(extra) ||
         Object.keys(extra).some((k) => k === '__proto__' || Object.hasOwn(entry, k))) throw new Error('invalid usage extension');
+      if (Object.hasOwn(extra, 'codexCounters')) {
+        codex = extra.codexCounters;
+        if (!r.replay_key || !validCounters(entry, codex)) throw new Error('invalid Codex counters');
+        delete extra.codexCounters;
+      }
       Object.assign(entry, extra);
     }
     rows.push({
-      entry, fingerprint: r.fingerprint, source_key: r.source_key, replay_key: r.replay_key, reported_cost: r.reported_cost,
+      id: r.id, price_id: r.price_id, entry, codex, fingerprint: r.fingerprint, source_key: r.source_key,
+      replay_key: r.replay_key, reported_cost: r.reported_cost,
       local_state: r.local_state, import_kind: r.import_kind, price: price?.price ?? null, price_json: price?.price_json ?? 'null',
     });
   }
@@ -157,17 +172,18 @@ export function eventWriter(db) {
     } else {
       const { client, sessionId: sid, directory, title, timestamp, model, inputTokens, outputTokens, reasoningTokens,
         cacheReadTokens, cacheWriteTokens, costUsd, ...extra } = row.entry;
-      const keepCharge = prior?.reported_cost && !row.reported_cost;
+      const keepCharge = prior?.reported_cost && (row.import_kind || !row.reported_cost);
+      if (row.codex) extra.codexCounters = row.codex;
       const result = put.run(id ?? null, row.fingerprint, client, sessionId(row.entry), timestamp, model,
         inputTokens, outputTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens,
-        keepCharge ? prior.cost_usd : costUsd, keepCharge ? 1 : row.reported_cost,
+        keepCharge ? prior.entry.costUsd : costUsd, keepCharge ? 1 : row.reported_cost,
         Object.keys(extra).length ? JSON.stringify(extra) : null);
       id ??= result.lastInsertRowid;
     }
     const primary = keepExisting ? prior : row, secondary = keepExisting ? row : prior;
     // A corrected model must not inherit the old model's fallback rate.
-    const sameModel = !prior || prior.model === row.entry.model;
-    const fallback = sameModel ? prior?.price_id ?? priceId(row.price_json) : keepExisting ? prior.price_id : null;
+    const sameModel = !prior || prior.entry.model === row.entry.model;
+    const fallback = sameModel ? prior?.price_id ?? priceId(row.price_json) : keepExisting ? prior.price_id : priceId(row.price_json);
     putSource.run(id, primary?.source_key ?? secondary?.source_key ?? null,
       primary?.replay_key ?? secondary?.replay_key ?? null, row.local_state ?? prior?.local_state ?? null,
       prior?.import_kind ?? row.import_kind ?? null, fallback);
@@ -175,24 +191,27 @@ export function eventWriter(db) {
   return write;
 }
 
-export function storedIdentities(db, clients) {
-  const { where, args } = eventScope({ clients });
-  return db.prepare(`SELECT e.id,e.client,e.model,e.fingerprint,e.reported_cost,e.cost_usd,
-    e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_write_tokens AS total_tokens,
-    s.source_key,s.replay_key,s.local_state,s.import_kind,s.price_id
-    FROM usage_events e JOIN usage_sources s ON s.event_id=e.id WHERE ${where} ORDER BY e.id`).all(...args);
+// A backfilled predecessor can also split a delta whose own file is gone.
+// This is a correction, not evidence that the successor was scanned/imported.
+export function reconcileEvents(db, write, clients, rows, options) {
+  const stored = readEventRows(db, { clients });
+  const result = reconcileUsage(stored, rows, options);
+  for (const { row, prior, fingerprint } of result.corrections) write({ ...row, fingerprint }, prior);
+  return result;
 }
 
 export function applyScan(db, rows, scans, at) {
   const write = eventWriter(db);
-  const { matches, missing } = reconcileUsage(storedIdentities(db, scans.map(s => s.id)), rows);
+  const { matches, missing } = reconcileEvents(db, write, scans.map(s => s.id), rows);
   const archive = db.prepare("UPDATE usage_sources SET local_state='history' WHERE event_id=?");
   const complete = new Set(scans.filter((s) => s.status === 'ok').map((s) => s.id));
   for (const prior of missing) {
-    if (prior.local_state === 'current' && complete.has(prior.client)) archive.run(prior.id);
+    if (prior.local_state === 'current' && complete.has(prior.entry.client)) archive.run(prior.id);
   }
+  const observed = new Map();
   for (const { row, prior, fingerprint, keepExisting } of matches) {
     write({ ...row, fingerprint, local_state: 'current' }, prior, keepExisting);
+    observed.set(row.entry.client, (observed.get(row.entry.client) ?? 0) + 1);
   }
   const putRun = db.prepare(`INSERT INTO collection_runs
     (client, attempted_at, last_success_at, status, entry_count, warnings_json) VALUES (?, ?, ?, ?, ?, ?)
@@ -200,7 +219,7 @@ export function applyScan(db, rows, scans, at) {
       last_success_at = COALESCE(excluded.last_success_at, last_success_at), status = excluded.status,
       entry_count = excluded.entry_count, warnings_json = excluded.warnings_json`);
   for (const scan of scans) {
-    putRun.run(scan.id, at, scan.status === 'ok' ? at : null, scan.status, scan.entries.length, JSON.stringify(scan.warnings));
+    putRun.run(scan.id, at, scan.status === 'ok' ? at : null, scan.status, observed.get(scan.id) ?? 0, JSON.stringify(scan.warnings));
   }
   db.exec('DELETE FROM usage_sessions WHERE id NOT IN (SELECT session_ref FROM usage_events WHERE session_ref IS NOT NULL)');
   db.exec('DELETE FROM import_prices WHERE id NOT IN (SELECT price_id FROM usage_sources WHERE price_id IS NOT NULL)');

@@ -38,6 +38,7 @@ frontend/ 源码 -> Next 静态导出 frontend/out/ -> src/webserver.js 提供�
 | `src/database.js`、`src/usageimports.js` | 项目数据库、快照、跨进程版本检测及 CLI 只读访问 |
 | `src/dbupgrade.js`、`src/usageevents.js` | v1 迁移与核对、v2 表结构、SQL 查询、请求写入和来源状态 |
 | `src/usageidentity.js`、`src/sqliterows.js` | 请求身份与重复次数匹配；兼容最低 Node 版本的 SQLite 流式读取 |
+| `src/codexcounters.js` | Codex 累计用量差分，按同一线程的已保存记录和本次日志校正分段缺失或补齐后的用量 |
 | `src/clients/xai.js`、`src/xaiimport.js` | xAI 统一用量 CSV 解析、导入范围、去重和预览 |
 | `src/dbtransfer.js`、`src/dbcommand.js` | SQLite 备份验证/合并与 CLI 文件操作 |
 | `src/ghsync.js` | 可选的私有 GitHub 仓库手动备份与合并恢复（见[GitHub 备份](github-backup.md)） |

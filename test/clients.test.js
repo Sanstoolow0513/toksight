@@ -19,6 +19,22 @@ import { parseArgs } from '../src/args.js';
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
+test('skipped malformed input marks only the affected scans partial, without exposing log contents', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'toksight-incomplete-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = { TOKSIGHT_CONFIG_DIR: home, KIMI_CODE_HOME: path.join(fixtures, 'kimi'),
+    ANTIGRAVITY_CLI_DIR: path.join(fixtures, 'antigravity'), GEMINI_CLI_HOME: path.join(fixtures, 'gemini') };
+  const dir = path.join(home, '.codex', 'sessions');
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, 'truncated.jsonl'), '{"private_log_text":');
+  const { scans, warnings } = await collectAll({ offline: true }, { env, home, forSnapshot: true });
+  const partial = scans.filter(s => s.status === 'partial');
+  assert.deepEqual(partial.map(s => s.id).sort(), ['antigravity', 'codex', 'gemini', 'kimi']);
+  assert.equal(partial.find(s => s.id === 'kimi').entries.length, 5);
+  assert.equal(scans.find(s => s.id === 'claude').status, 'ok');
+  assert.doesNotMatch(warnings.join(' '), /private_log_text/);
+});
+
 test('xAI unified usage is an import-only client with two token vocabularies and no account fields', async () => {
   const ctx = { env: {}, home: path.join(fixtures, 'xai') };
   assert.deepEqual(xai.sourceRoots(ctx), []);

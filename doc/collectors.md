@@ -45,7 +45,13 @@ Gemini CLI 在 macOS 同时扫描普通目录和 Seatbelt 的 `~/.cache/.gemini/
 
 ### 多次刷新之间的匹配
 
-`identifyUsage` 把 Claude、Gemini、OpenCode 的消息 ID 或 Antigravity 的步骤序号与客户端、会话一起计算摘要。只有来源相同的请求才按该 ID 更新。`identifyReplay` 另存用于匹配副本的摘要：Gemini 仅在一侧有明确导入标记时跨会话匹配；Codex 按线程、时间和原始用量快照匹配归档分段。已保存的 Gemini 原会话和 Codex 已知模型不会因只剩副本或分段缺少上下文而重复累计。相同内容的独立请求仍保留多次出现。
+`identifyUsage` 把 Claude、Gemini、OpenCode 的消息 ID 或 Antigravity 的步骤序号与客户端、会话一起计算摘要。只有来源相同的请求才按该 ID 更新。Gemini 仅在一侧有明确导入标记时跨会话匹配，优先保留原会话。
+
+Codex 按线程、时间和原始用量快照匹配归档分段，即使快照只有 `last_token_usage` 也能匹配。两个不同的累计快照即使同一毫秒的单次用量相同，也分别保留。归档缺少会话头或模型上下文时，沿用已匹配请求的提供商、目录和模型。
+
+仅有 `total_token_usage` 的请求按相邻累计值做差。合并时结合已保存的同线程快照；补齐中间段会缩短后续请求的差分区间，移走或清理中间段不会再扩大区间。首条累计值找不到已知前序记录时只作基准，不算一次请求。普通 CLI 和刷新都在合并后统计；日期筛选不会丢掉计算差值所需的较早记录。
+
+ZCode 数据库有推理 token 明细，rollout 没有。两种来源之间按会话、时间、模型和四类计费用量匹配，优先保留数据库的推理明细、目录和标题，补充日志中的提供商。先匹配完全相同的记录，再逐条匹配另一来源的副本，保留重复次数。同一来源内部和其他客户端仍按完整用量区分。
 
 这些摘要不写入标准记录或 CLI JSON。v1 旧行缺少来源 ID，首次重新采集时按原有用量字段和出现次数匹配，无法仅凭旧数据追溯已经改变了内容的历史。详见[历史保留与合并](storage-pricing.md#已提交快照)。
 
@@ -71,6 +77,6 @@ Gemini CLI 在 macOS 同时扫描普通目录和 Seatbelt 的 `~/.cache/.gemini/
 可选提供商信息和 Claude 1h 缓存写入子集见[本机价格库](local-pricing.md#提供商映射)。
 这些元数据不参与去重身份，也不改变五类 token 数的原有含义。
 
-坏文件/坏行应跳过或给 warning，解析器不因单个来源损坏而抛出；空用量行跳过。`collectAll` 用 `Promise.allSettled` 隔离各客户端异常。根目录不存在时 `walkFiles` 静默，其他读取失败（如 `EACCES`、`ENOTDIR`）报警；存在但不可读或不可解析的 Kimi `state.json` 也报警。
+坏文件或坏行不影响其他有效请求，空用量行跳过。`collectAll` 用 `Promise.allSettled` 隔离各客户端异常。采集器通过可选的 `onInvalid` 回调报告跳过的坏行，按客户端汇总数量，不把原始内容写入警告。JSONL 截断、OpenCode 消息解析失败或其他读取错误会使相应客户端本轮采集不完整，暂停历史清理。根目录不存在时 `walkFiles` 静默，其他读取失败（如 `EACCES`、`ENOTDIR`）报警；存在但不可读或不可解析的 Kimi `state.json` 也报警。
 
-时间戳统一为毫秒 epoch 或 `null`，非法 `Date.parse` 结果不可保留为 `NaN`。`--since` / `--until` 排除无可用时间戳的记录时要在 `warnings` 说明；warning 在 CLI stderr 与 JSON `warnings` 中可见。Windows 路径也要用 fixture 验证，`pathExists` 将文件路径中的 `ENOTDIR` 当作不存在处理。
+时间戳统一为毫秒 epoch 或 `null`，非法 `Date.parse` 结果不可保留为 `NaN`。`--since` / `--until` 排除无可用时间戳的记录时要在 `warnings` 说明；警告在 CLI stderr 与 JSON `warnings` 中可见。Windows 路径也要用 fixture 验证，`pathExists` 用 `stat` 检查文件和目录，检查采集源时只对 `ENOENT` 保持静默。

@@ -25,24 +25,24 @@ export function sourceRoots({ env = process.env, home = os.homedir() } = {}) {
 // absent or cannot be read (e.g. Node without node:sqlite), never both, so
 // messages are never double counted. SQLite-era rows hardcode `cost: 0` as a placeholder,
 // so only non-zero self-reported costs are honored there.
-export async function collect({ env, home, roots } = {}) {
+export async function collect({ env, home, roots, onInvalid } = {}) {
   const scanRoots = roots ?? sourceRoots({ env, home });
   const base = scanRoots[0];
   const warnings = [];
 
-  const dbEntries = await collectFromDb(base, warnings);
+  const dbEntries = await collectFromDb(base, warnings, onInvalid);
   if (dbEntries) return { entries: dbEntries, warnings };
 
-  const entries = await collectFromJson(path.join(base, 'storage', 'message'), warnings);
+  const entries = await collectFromJson(path.join(base, 'storage', 'message'), warnings, onInvalid);
   return { entries, warnings };
 }
 
-async function collectFromDb(base, warnings) {
+async function collectFromDb(base, warnings, onInvalid) {
   const dbPath = path.join(base, 'opencode.db');
   // A missing db just means OpenCode's v1.2+ layout was never used — fall back
   // to legacy storage silently; the warning fires only when the db exists but
   // cannot be read (locked, or Node without node:sqlite).
-  if (!(await pathExists(dbPath))) return null;
+  if (!(await pathExists(dbPath, warnings))) return null;
 
   let db;
   try {
@@ -75,7 +75,7 @@ async function collectFromDb(base, warnings) {
       try {
         for (const row of sqliteRows(db, query)) {
           if (!current && seen.has(row.id)) continue;
-          const entry = dbEntry(row, current);
+          const entry = dbEntry(row, current, onInvalid);
           if (!entry) continue;
           entries.push(identifyUsage(entry, row.id));
           if (current && row.id != null && tables.has('message')) seen.add(row.id);
@@ -92,11 +92,12 @@ async function collectFromDb(base, warnings) {
   return entries;
 }
 
-function dbEntry(row, current) {
+function dbEntry(row, current, onInvalid) {
   let data;
   try {
     data = JSON.parse(row.data);
   } catch {
+    onInvalid?.();
     return null;
   }
   if (!data?.tokens || (!current && data.role !== 'assistant')) return null;
@@ -106,7 +107,10 @@ function dbEntry(row, current) {
   const cacheRead = tokens.cache?.read ?? 0;
   const cacheWrite = tokens.cache?.write ?? 0;
   const reasoning = tokens.reasoning ?? 0;
-  if (![input, output, cacheRead, cacheWrite, reasoning].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  if (![input, output, cacheRead, cacheWrite, reasoning].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    onInvalid?.();
+    return null;
+  }
   if (!input && !output && !cacheRead && !cacheWrite) return null;
 
   const model = current ? data.model?.id : data.modelID;
@@ -132,7 +136,7 @@ function dbEntry(row, current) {
 // Legacy v1.1.x layout: one JSON file per message. Assistant messages carry a
 // `tokens` object and, when the provider pricing was known to OpenCode, a
 // precomputed `cost` — honored as-is (a missing/zero cost there is real).
-async function collectFromJson(root, warnings) {
+async function collectFromJson(root, warnings, onInvalid) {
   const entries = [];
   const { files, warnings: walkWarnings } = await walkFiles(root, { filter: (name) => name.endsWith('.json') });
   warnings.push(...walkWarnings);
@@ -142,6 +146,7 @@ async function collectFromJson(root, warnings) {
     try {
       o = await readJson(file);
     } catch {
+      onInvalid?.();
       continue;
     }
     if (!o || o.role !== 'assistant') continue;
