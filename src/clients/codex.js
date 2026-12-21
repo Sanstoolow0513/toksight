@@ -107,7 +107,16 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
     if (pending && (!includeBaselines || time == null)) continue;
     const tokens = pending ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }
       : current ? tokenFields(current) : tokenFields(cumulative, baseline.cumulative);
-    if (!tokens) continue;
+    if (!tokens) {
+      // A zero delta normally leaves no row. If it immediately confirms
+      // the previous increment at the same millisecond, retain that total
+      // on the increment so rotation cannot reverse their known order.
+      if (!current && baseline?.increment && time != null && time === baseline.time &&
+          compareCounters(baseline.cumulative, cumulative) === 0) {
+        rememberCounters(baseline.increment, cumulative);
+      }
+      continue;
+    }
     // A single rollout keeps its original file order. The explicit last
     // can immediately follow the same snapshot without a last field.
     if (derived && current && cumulative && time != null && derived.time === time &&
@@ -127,6 +136,7 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
     };
     if (time != null) identifyReplay(entry, [sessionId, time, snapshotKey(total), snapshotKey(last)]);
     rememberCounters(entry, cumulative, current ? undefined : pending ? null : baseline.time ?? undefined);
+    if (!cumulative && previous) previous.increment = entry;
     entries.push(entry);
   }
 }

@@ -4,6 +4,9 @@
 const checkpoints = new WeakMap();
 const fields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens'];
 const valid = n => Number.isSafeInteger(n) && n >= 0;
+const validTotal = a => Array.isArray(a) && a.length === fields.length && a.every(valid);
+const covers = (total, amount) => total.every((n, i) => n >= amount[i]);
+const subtract = (total, amount) => total.map((n, i) => n - amount[i]);
 
 // The input counter includes cache reads. Output already includes reasoning.
 const vector = e => [e.inputTokens + e.cacheReadTokens, e.cacheReadTokens, e.outputTokens, e.reasoningTokens];
@@ -22,6 +25,9 @@ export function compareCounters(a, b, explicitA = false, explicitB = false) {
 export function codexMeasurement(row, prior) {
   const old = prior.codex?.from, next = row.codex?.from;
   if (!row.codex || next === null || (old != null && (next == null || old > next))) return prior;
+  // A subsequent copy of a last-only request may lack the immediately
+  // following snapshot that confirmed its cumulative total.
+  if (!row.codex.total && prior.codex?.total && row.replay_key === prior.replay_key) return prior;
   // Same-millisecond predecessors can have different totals. For the same
   // raw counter, keep the narrower delta even if the earlier v2 observation
   // predates stored checkpoints. Never apply that rule to explicit last usage.
@@ -63,10 +69,12 @@ export function codexCounters(entry) {
 export function validCounters(entry, checkpoint) {
   if (entry.client !== 'codex' || typeof entry.sessionId !== 'string' || !Number.isSafeInteger(entry.timestamp)) return false;
   if (checkpoint?.total === null) return Object.keys(checkpoint).length === 1;
-  return Array.isArray(checkpoint?.total) && checkpoint.total.length === fields.length && checkpoint.total.every(valid) &&
-    Object.keys(checkpoint).every(k => k === 'total' || k === 'from') &&
-    (!Object.hasOwn(checkpoint, 'from') || (Number.isSafeInteger(checkpoint.from) &&
-      checkpoint.from >= -8640000000000000 && checkpoint.from <= entry.timestamp));
+  const validTime = t => Number.isSafeInteger(t) && t >= -8640000000000000 && t <= entry.timestamp;
+  const start = checkpoint?.backupStart;
+  return validTotal(checkpoint?.total) && Object.keys(checkpoint).every(k => ['total', 'from', 'backupStart'].includes(k)) &&
+    (!Object.hasOwn(checkpoint, 'from') || validTime(checkpoint.from)) &&
+    (!Object.hasOwn(checkpoint, 'backupStart') || (validTime(start?.time) && validTotal(start.total) &&
+      Object.keys(start).length === 2 && covers(subtract(checkpoint.total, vector(entry)), start.total)));
 }
 
 // Last-only observations advance the preceding counter. If its file has
@@ -78,7 +86,7 @@ function baselineFor({ entry, codex }, previous, increments) {
     const time = increment.row.entry.timestamp;
     if (codex.from != null && time > codex.from && (!previous || previous.row.entry.timestamp <= codex.from)) {
       const delta = vector(entry);
-      const saved = codex.total.map((n, i) => n - delta[i]);
+      const saved = subtract(codex.total, delta);
       if (!total || previous.row.entry.timestamp < codex.from || compareCounters(saved, total) > 0) total = saved;
     }
     if (total) {
@@ -89,39 +97,84 @@ function baselineFor({ entry, codex }, previous, increments) {
   return { previous, total };
 }
 
-// A repeated total can have a positive delta in one scan if that scan
-// missed earlier requests. Find the gap on each side independently. Only
-// transfer an origin to multiple requests when all four counters agree.
-function coveredParts(parts, entry) {
-  const remaining = vector(entry);
+// An explicit request can confirm a later total while an earlier part
+// of a restored interval is still missing. Remember the lower bound on
+// the surviving checkpoint until the gap is filled. This is evidence of
+// origin only: never synthesize a charge for missing tokens.
+function protectBackupSpan(source, { billed, corrections }) {
+  const { total, from, backupStart } = source.codex;
+  if (!total || (!backupStart && from == null)) return;
+  const start = backupStart ?? { time: from, total: subtract(total, vector(source.entry)) };
+  if (!validTotal(start.total)) return;
+  let cursor = total, owner, gap = false;
+  for (let i = billed.length - 1; i >= 0; i--) {
+    const part = billed[i];
+    const { entry, codex } = part.row;
+    if (entry.timestamp < start.time) break;
+    const end = codex.total ?? cursor;
+    const before = subtract(end, vector(entry));
+    if (!covers(cursor, end) || !covers(before, start.total)) break;
+    if (codex.total) owner ??= part;
+    if (!covers(end, cursor)) gap = true;
+    if (!part.prior?.import_kind && !part.row.import_kind) {
+      part.row = { ...part.row, import_kind: 'backup' };
+      if (part.archived) corrections.set(part.prior, part);
+    }
+    cursor = before;
+    if (covers(start.total, cursor)) break;
+  }
+  if (!owner || (!gap && covers(start.total, cursor))) return;
+  const { row } = owner;
+  if (row.codex.backupStart && covers(start.total, row.codex.backupStart.total)) return;
+  owner.row = { ...row, codex: { ...row.codex, backupStart: start } };
+  owner.keepExisting = false;
+  if (owner.archived) corrections.set(owner.prior, owner);
+}
+
+// The part of a delta resolved by new observations is the original
+// amount minus the remaining charge. Require all four counters to agree.
+function coveredParts(parts, source, remainder, backed, state) {
+  const { entry, codex } = source;
+  if (remainder && size(entry) <= size(remainder)) return [];
+  const remaining = remainder ? subtract(vector(entry), vector(remainder)) : vector(entry);
   for (let i = parts.length - 1; i >= 0; i--) {
     const amount = vector(parts[i].row.entry);
     for (let j = 0; j < remaining.length; j++) remaining[j] -= amount[j];
     if (remaining.every(n => n === 0)) return parts.splice(i);
     if (remaining.some(n => n < 0)) break;
   }
-  return parts.splice(-1);
+  if (backed && codex && !codex.backupStart) protectBackupSpan(source, state);
+  // Only a confirmed repetition can be an alias of a single earlier
+  // request even when one side lacks a complete starting counter.
+  return remainder ? [] : parts.splice(-1);
 }
 
-function matchRepeated(item, fresh, retained, matches, used, corrections) {
-  if (item.prior) {
-    // Reuse the saved delta's row for one of its actual requests, and
-    // carry its source state (not its ID or charge) to the others.
-    const [active, ...others] = coveredParts(fresh, item.prior.entry);
-    if (!active) return;
-    used.add(item.prior);
-    active.prior = item.prior;
-    const { entry, import_kind, local_state, price_id, price } = item.prior;
-    for (const part of others) part.origin = { entry, import_kind, local_state, price_id, price };
+function splitDelta(item, observation, repeated, state) {
+  const { fresh, retained, matches, used, corrections, importing } = state;
+  const remainder = repeated ? null : item.row.entry;
+  // Carry the saved backup's protection through each partial split. Only
+  // reuse its physical row once no charge remains at the original time.
+  if (item.prior && (repeated || item.prior.import_kind)) {
+    const parts = coveredParts(fresh, item.prior, remainder, item.prior.import_kind, state);
+    if (repeated) {
+      const active = parts.shift();
+      if (!active) return;
+      used.add(item.prior);
+      active.prior = item.prior;
+    }
+    if (repeated || !importing) {
+      const { entry, import_kind, local_state, price_id, price } = item.prior;
+      for (const part of parts) part.origin = { entry, import_kind, local_state, price_id, price };
+    }
   }
-  if (item.archived) return;
-  // Conversely, a new aggregate can stand for several saved requests.
-  // Preserve their individual times, models, and any narrower deltas.
-  const parts = coveredParts(retained, item.incomingDelta ?? item.row.entry);
-  if (!parts.length) item.redundant = true;
+  // In the opposite direction a wider backup can cover saved requests.
+  // A wider local delta alone must not make missing history current.
+  if (item.archived || (!repeated && !importing)) return;
+  const parts = coveredParts(retained, observation, remainder, importing, state);
+  if (repeated && !parts.length) item.redundant = true;
   for (const [i, saved] of parts.entries()) {
-    const match = i === 0 ? item : { row: saved.row, supplemental: true };
-    if (i) matches.push(match);
+    const match = repeated && i === 0 ? item : { row: saved.row, supplemental: true };
+    if (match.supplemental) matches.push(match);
     used.add(saved.prior);
     match.prior = saved.prior;
     match.keepExisting = saved.row === saved.prior;
@@ -155,7 +208,7 @@ function orderTimeline(timeline) {
           // a newly discovered predecessor can still shrink that delta.
           const { entry, codex } = count.row;
           const tiedBaseline = counts.length === 1 && codex.from === entry.timestamp;
-          const own = codex.from === undefined || (known && !tiedBaseline) ? size(entry) : 1;
+          const own = tiedBaseline ? 0 : (known || codex.from === undefined ? size(entry) : 1);
           while (index < last.length && base + size(last[index].row.entry) <= next - own) {
             base += size(last[index].row.entry);
             timeline[pos++] = last[index++];
@@ -177,7 +230,7 @@ function orderTimeline(timeline) {
 
 // Include retained events as well as this scan. Only move a baseline forward:
 // a rotated (or explicitly pruned) predecessor must never enlarge a delta.
-export function reconcileCounters(matches, stored, used) {
+export function reconcileCounters(matches, stored, used, importing) {
   const sessions = new Map();
   function add(item) {
     const { entry, codex } = item.row;
@@ -191,32 +244,38 @@ export function reconcileCounters(matches, stored, used) {
   }
   const corrections = new Map();
   for (const timeline of sessions.values()) {
-    if (!timeline.some(item => item.row.codex.from !== undefined)) continue;
+    if (!timeline.some(item => item.row.codex.from !== undefined ||
+        item.row.codex.backupStart || item.prior?.codex?.backupStart)) continue;
     orderTimeline(timeline);
     let anchor;
     const increments = [], fresh = [], retained = [];
+    const state = { fresh, retained, matches, used, corrections, importing, billed: [] };
     for (const item of timeline) {
       const { row } = item;
+      const observation = item.observation ?? row;
       const { entry, codex } = row;
       const baseline = codex.from !== undefined ? baselineFor(row, anchor, increments) : null;
       const time = baseline?.previous?.row.entry.timestamp;
+      let repeated = false;
       if (time != null && (codex.from == null || time >= codex.from)) {
         const tokens = tokenFields(codex.total, baseline.total);
         if (tokens && (codex.from === null || size(tokens) < size(entry))) {
           item.row = { ...row, fingerprint: null, entry: { ...entry, ...tokens }, codex: { ...codex, from: time } };
           item.keepExisting = false;
           if (item.archived) corrections.set(item.prior, item);
-        } else if (codex.total.every((n, i) => n === baseline.total[i])) {
-          if (codex.from != null) matchRepeated(item, fresh, retained, matches, used, corrections);
-          continue;
-        }
+        } else repeated = codex.total.every((n, i) => n === baseline.total[i]);
       }
+      if (!repeated && item.row.codex.from !== null) state.billed.push(item);
+      if (item.prior?.codex?.backupStart) protectBackupSpan(item.prior, state);
+      if (importing && !item.archived && observation.codex?.backupStart) protectBackupSpan(observation, state);
+      if (codex.from != null) splitDelta(item, observation, repeated, state);
+      if (repeated) continue;
       if (codex.total) {
         anchor = item;
         increments.length = 0;
         // Each side's next delta starts at its own last known total.
-        if (item.prior) fresh.length = 0;
-        if (!item.archived) retained.length = 0;
+        if (item.prior?.codex?.total) fresh.length = 0;
+        if (!item.archived && observation.codex?.total) retained.length = 0;
       } else increments.push(item);
       if (item.archived) retained.push(item);
       else if (!item.prior && item.row.codex.from !== null) fresh.push(item);

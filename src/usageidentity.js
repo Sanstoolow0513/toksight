@@ -124,9 +124,8 @@ function selectObservation(match, importing) {
     const growth = totalTokens(row.entry) - totalTokens(prior.entry);
     match.keepExisting = importing ? Boolean(prior.local_state) || growth <= 0 : growth < 0;
   } else if (row.entry.client === 'zcode' || row.entry.client === 'codex') {
-    // A repeated total may represent different gaps in the two sources.
-    // Preserve the incoming amount before selecting the narrower delta.
-    if (row.codex?.from != null) match.incomingDelta = row.entry;
+    // Keep each side's original baseline and amount when combining them.
+    if (row.codex) match.observation = row;
     match.row = mergeReplay(row, prior, importing);
     match.keepExisting = importing && isDeepStrictEqual(match.row.entry, prior.entry) &&
       isDeepStrictEqual(match.row.codex, prior.codex) && match.row.replay_key === prior.replay_key;
@@ -212,7 +211,7 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
     }
     selectObservation(match, importing);
   }
-  const corrections = reconcileCounters(matches, stored, used);
+  const corrections = reconcileCounters(matches, stored, used, importing);
   const missing = stored.filter(row => !used.has(row));
   matches = matches.filter(match => !match.redundant && match.row.codex?.from !== null);
   const assigned = new Set(byId.keys()), next = new Map();

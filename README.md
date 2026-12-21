@@ -50,7 +50,7 @@ Click **Refresh** or run `toksight refresh` to save new usage. Saved requests st
 
 Run `toksight prune-history` to preview local requests missing from the last successful scan. You can narrow the preview with `--client`, `--since` and `--until`. Repeat the same command with `--confirm` to delete the matching history. Current requests and CSV or backup imports are protected. If a scan encounters unreadable files or malformed records, it saves valid requests but suspends cleanup for that agent until the next successful refresh. This never modifies agent files.
 
-Codex reports use saved cumulative counters to account for gaps between log segments. Once the missing requests are available, a repeated total adds no extra charge. When ZCode switches between its database and rollout logs, matching requests retain their reasoning token counts. Restoring multiple backups of a streamed Claude response keeps the largest imported snapshot without replacing local corrections.
+Codex reports use saved cumulative counters to account for gaps between log segments. A repeated total adds no extra charge when the missing requests arrive. Requests covered by a backup stay protected from cleanup even if you restore the logs in stages. When ZCode switches between its database and rollout logs, matching requests retain their reasoning token counts. Restoring multiple backups of a streamed Claude response keeps the largest imported snapshot without replacing local corrections.
 
 The first writable open of a v1 database saves a standalone copy under `backups/before-v2-*.sqlite` next to `usage.sqlite` before migrating. Keep that copy if you need the older version. v2 can import both v1 and v2 backups; older versions cannot read v2.
 

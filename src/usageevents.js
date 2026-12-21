@@ -122,7 +122,9 @@ export function readEventRows(db, filters = {}) {
         Object.keys(extra).some((k) => k === '__proto__' || Object.hasOwn(entry, k))) throw new Error('invalid usage extension');
       if (Object.hasOwn(extra, 'codexCounters')) {
         codex = extra.codexCounters;
-        if (!r.replay_key || !validCounters(entry, codex)) throw new Error('invalid Codex counters');
+        if (!r.replay_key || !validCounters(entry, codex) || (codex.backupStart && r.import_kind !== 'backup')) {
+          throw new Error('invalid Codex counters');
+        }
         delete extra.codexCounters;
       }
       Object.assign(entry, extra);

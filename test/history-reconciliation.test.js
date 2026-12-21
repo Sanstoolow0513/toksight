@@ -374,11 +374,15 @@ test('invalid private Codex metadata cannot be imported or used as a baseline', 
   for (const [i, counters] of [
     { total: [1, 2, 3] }, { total: [1, -1, 0, 0] }, { total: [1, 0, 0, 0], from: null },
     { total: [1, 0, 0, 0], from: Date.parse(end.timestamp) + 1 }, { total: [1, 0, 0, 0], raw: 'not allowed' },
+    { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [-1, 0, 0, 0] } },
+    { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [1000, 500, 100, 100] } },
+    { total: [1000, 500, 100, 100], backupStart: { time: 0, total: [0, 0, 0, 0], raw: 1 } },
   ].entries()) {
     const file = path.join(source.home, 'invalid-' + i + '.sqlite');
     writeFileSync(file, bytes);
     const sql = new DatabaseSync(file);
     try {
+      if (counters.backupStart) sql.exec("UPDATE usage_sources SET import_kind='backup'");
       sql.prepare('UPDATE usage_events SET extra_json = ?').run(JSON.stringify({ codexCounters: counters }));
     } finally { sql.close(); }
     assert.throws(() => target.db.importDatabase(readFileSync(file)), { code: 'BAD_DATABASE' });
@@ -464,6 +468,92 @@ test('a repeated total tied with an explicit Codex request does not depend on fi
   const single = fixture(t);
   single.write(segment(0), meta, turn, a, repeat, b);
   await single.check(verify);
+});
+
+test('an imported Codex delta protects requests found in stages, not unrelated local records', async t => {
+  const a = counter(0, 10, 10), b = counter(1, 30, 20), c = counter(2, null, 30);
+  const d = counter(3, 60), later = counter(4, 100, 40);
+  const source = fixture(t);
+  source.write(segment(0), meta, turn, a, d);
+  await source.web.refresh();
+  const outer = source.db.exportDatabase();
+  for (const firstScan of [[a, b, d], [a, c, d], [b], [c]]) {
+    for (const restoreFirst of [true, false]) {
+      const { ctx, db, web, write, check } = fixture(t);
+      if (restoreFirst) db.importDatabase(outer);
+      write(segment(0), meta, turn, ...firstScan);
+      await web.refresh();
+      if (!restoreFirst) db.importDatabase(outer);
+      const split = readDatabaseBackup(db.exportDatabase()).rows;
+      assert.equal(split.length, 3);
+      assert.ok(split.every(r => r.import_kind === 'backup'));
+      write(segment(0), meta, turn, a, b, c, d, later);
+      await check(entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30, 40]));
+      write(segment(0), meta, turn);
+      await web.refresh();
+      assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 40);
+      assert.equal(db.importDatabase(outer).duplicates, 2);
+      assert.deepEqual(tokenCounts(db.read().entries), [10, 20, 30]);
+    }
+  }
+});
+
+test('a later explicit checkpoint does not discard backup coverage for an unresolved earlier gap', async t => {
+  const a = counter(0, 10, 10), b = counter(1, 30, 20), c = counter(2, 60, 30);
+  for (const d of [counter(3, 60), counter(3, 100)]) {
+    const source = fixture(t);
+    source.write(segment(0), meta, turn, a, d);
+    await source.web.refresh();
+    const outer = source.db.exportDatabase();
+    for (const restoreFirst of [true, false]) {
+      const { ctx, db, web, write } = fixture(t);
+      if (restoreFirst) db.importDatabase(outer);
+      write(segment(0), meta, turn, a, c, d);
+      await web.refresh();
+      if (!restoreFirst) db.importDatabase(outer);
+      assert.ok(readDatabaseBackup(db.exportDatabase()).rows.every(r => r.import_kind === 'backup'));
+      assert.equal(db.importDatabase(outer).duplicates, 2);
+      assert.doesNotMatch(JSON.stringify(await web()), /backupStart|codexCounters/);
+      const intermediate = db.exportDatabase();
+      const replica = fixture(t);
+      replica.db.importDatabase(intermediate);
+      for (const target of [{ ctx, db, web, write }, replica]) {
+        target.write(segment(0), meta, turn, a, b, c, d);
+        await target.web.refresh();
+        target.write(segment(0), meta, turn);
+        await target.web.refresh();
+        assert.equal(pruneHistory({ confirm: true }, target.ctx).removed, 0);
+        assert.equal(summarize(target.db.read().entries).totalTokens, d.info.total_token_usage.input_tokens);
+      }
+    }
+  }
+});
+
+test('the last-only increment before a same-time repeated counter is counted once after backfill', async t => {
+  const a = counter(0, 10, 10), b = counter(1, 30, 20);
+  const c = counter(2, null, 30), d = counter(2, 60);
+  const all = [a, b, c, d];
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30]);
+  for (const gap of [[a, c, d], [a, b, d]]) {
+    const backups = [];
+    for (const [start, next] of [[gap, all], [all, gap]]) {
+      const { db, web, write, check } = fixture(t);
+      write(segment(0), meta, turn, ...start);
+      await web.refresh();
+      backups.push(db.exportDatabase());
+      write(segment(0), meta, turn, ...next);
+      await check(verify);
+      await check(verify);
+    }
+    for (const [one, two] of [backups, backups.toReversed()]) {
+      const { db } = fixture(t);
+      db.importDatabase(one);
+      db.importDatabase(two);
+      verify(db.read().entries);
+      assert.equal(db.importDatabase(one).duplicates, 3);
+      assert.equal(db.importDatabase(two).duplicates, 3);
+    }
+  }
 });
 
 test('overlapping backups can fill different gaps at the same repeated counter', async t => {
