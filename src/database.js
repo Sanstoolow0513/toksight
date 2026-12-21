@@ -310,7 +310,7 @@ export function createUsageDatabase({ file, env, home } = {}) {
   }
 
   function importValidatedBackup(backup, importedAt = new Date().toISOString()) {
-    let imported = 0, duplicates = 0, updated = 0, latestAt = null;
+    let imported = 0, updated = 0, latestAt = null;
     const backupPrices = new Map(backup.prices);
     const backupLookup = createPriceLookup(backup.catalog);
     db.exec('BEGIN IMMEDIATE');
@@ -319,16 +319,15 @@ export function createUsageDatabase({ file, env, home } = {}) {
       const write = eventWriter(db);
       const importedClients = [...new Set(backup.rows.map(row => row.entry.client))];
       const { matches } = reconcileEvents(db, write, importedClients, backup.rows, { importing: true });
-      for (const { row, prior: previous, fingerprint, keepExisting } of matches) {
+      for (const { row, prior: previous, origin, fingerprint, keepExisting, supplemental } of matches) {
         if (!previous) imported++;
-        else if (!keepExisting || (row.reported_cost && !previous.reported_cost)) updated++;
-        else duplicates++;
+        else if (!supplemental && (!keepExisting || (row.reported_cost && !previous.reported_cost))) updated++;
         const { entry } = row;
         const rate = entry.client === 'xai' ? null :
           row.price ?? backupLookup(entry.model, entry.client, entry) ?? backupPrices.get(entry.model) ?? null;
         // An imported backup is not evidence that its logs exist on this device.
         write({ ...row, fingerprint, local_state: null, import_kind: entry.client === 'xai' ? 'xai' : 'backup',
-          price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous, keepExisting);
+          price_json: row.price === rate ? row.price_json : JSON.stringify(rate) }, previous ?? origin, keepExisting);
         if (row.entry.timestamp != null) latestAt = Math.max(latestAt ?? row.entry.timestamp, row.entry.timestamp);
       }
       if (updated) removeUnusedContext(db);
@@ -359,6 +358,9 @@ export function createUsageDatabase({ file, env, home } = {}) {
       throw err;
     }
     cached = null;
+    // Count each backup row once, even if a repeated total represents
+    // several already-saved requests or adds no new observation.
+    const duplicates = backup.rows.length - imported - updated;
     return { imported, duplicates, updated, latestAt, entries: read().entries.length };
   }
 

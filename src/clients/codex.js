@@ -91,11 +91,11 @@ function mergeSegments(segments) {
     }
   }
   return events.sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity) ||
-    compareCounters(a.cumulative, b.cumulative));
+    compareCounters(a.cumulative, b.cumulative, !!a.current, !!b.current));
 }
 
 function appendUsage(entries, sessionId, events, includeBaselines) {
-  let previous;
+  let previous, derived;
   for (const event of events) {
     const { time, model, directory, providerId, total, last, cumulative, current } = event;
     const baseline = previous;
@@ -108,6 +108,11 @@ function appendUsage(entries, sessionId, events, includeBaselines) {
     const tokens = pending ? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 }
       : current ? tokenFields(current) : tokenFields(cumulative, baseline.cumulative);
     if (!tokens) continue;
+    // A single rollout keeps its original file order. The explicit last
+    // can immediately follow the same snapshot without a last field.
+    if (derived && current && cumulative && time != null && derived.time === time &&
+        compareCounters(derived.cumulative, cumulative) === 0) entries.pop();
+    derived = current ? undefined : event;
     const entry = {
       client: id,
       sessionId,

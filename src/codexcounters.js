@@ -11,9 +11,12 @@ const size = e => e.inputTokens + e.cacheReadTokens + e.outputTokens;
 const counterSize = values => values[0] + values[2];
 export const addCounters = (a, b) => a.map((n, i) => n + b[i]);
 
-export function compareCounters(a, b) {
+// For an equal timestamp and total, account for an explicit request
+// before its cumulative-only repetition, independent of file order.
+export function compareCounters(a, b, explicitA = false, explicitB = false) {
   if (!a || !b) return 0;
-  return counterSize(a) - counterSize(b) || a[1] - b[1] || a[3] - b[3];
+  return counterSize(a) - counterSize(b) || a[1] - b[1] || a[3] - b[3] || a[0] - b[0] ||
+    Number(explicitB) - Number(explicitA);
 }
 
 export function codexMeasurement(row, prior) {
@@ -86,21 +89,44 @@ function baselineFor({ entry, codex }, previous, increments) {
   return { previous, total };
 }
 
-// A repeated cumulative counter normally yields no request. Rotation may
-// produce a positive delta on just one side. In that case prefer the earlier
-// measurement, without folding together two explicit last observations.
-function matchRepeated(item, previous, used, corrections) {
-  const saved = item.archived ? item : previous;
-  const active = item.archived ? previous : item;
-  if (!saved.archived || active.prior || used.has(saved.prior)) return;
-  used.add(saved.prior);
-  active.prior = saved.prior;
-  if (saved === previous) {
-    active.keepExisting = saved.row === saved.prior;
-    if (!active.keepExisting) {
-      corrections.delete(saved.prior);
-      active.row = saved.row;
-    }
+// A repeated total can have a positive delta in one scan if that scan
+// missed earlier requests. Find the gap on each side independently. Only
+// transfer an origin to multiple requests when all four counters agree.
+function coveredParts(parts, entry) {
+  const remaining = vector(entry);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const amount = vector(parts[i].row.entry);
+    for (let j = 0; j < remaining.length; j++) remaining[j] -= amount[j];
+    if (remaining.every(n => n === 0)) return parts.splice(i);
+    if (remaining.some(n => n < 0)) break;
+  }
+  return parts.splice(-1);
+}
+
+function matchRepeated(item, fresh, retained, matches, used, corrections) {
+  if (item.prior) {
+    // Reuse the saved delta's row for one of its actual requests, and
+    // carry its source state (not its ID or charge) to the others.
+    const [active, ...others] = coveredParts(fresh, item.prior.entry);
+    if (!active) return;
+    used.add(item.prior);
+    active.prior = item.prior;
+    const { entry, import_kind, local_state, price_id, price } = item.prior;
+    for (const part of others) part.origin = { entry, import_kind, local_state, price_id, price };
+  }
+  if (item.archived) return;
+  // Conversely, a new aggregate can stand for several saved requests.
+  // Preserve their individual times, models, and any narrower deltas.
+  const parts = coveredParts(retained, item.incomingDelta ?? item.row.entry);
+  if (!parts.length) item.redundant = true;
+  for (const [i, saved] of parts.entries()) {
+    const match = i === 0 ? item : { row: saved.row, supplemental: true };
+    if (i) matches.push(match);
+    used.add(saved.prior);
+    match.prior = saved.prior;
+    match.keepExisting = saved.row === saved.prior;
+    corrections.delete(saved.prior);
+    if (!match.keepExisting) match.row = saved.row;
   }
 }
 
@@ -115,16 +141,21 @@ function orderTimeline(timeline) {
     while (end < timeline.length && timeline[end].row.entry.timestamp === timeline[start].row.entry.timestamp) end++;
     if (end > start + 1) {
       const tied = timeline.slice(start, end);
-      const counts = tied.filter(t => t.row.codex.total).sort((a, b) => compareCounters(a.row.codex.total, b.row.codex.total));
+      const counts = tied.filter(t => t.row.codex.total).sort((a, b) =>
+        compareCounters(a.row.codex.total, b.row.codex.total,
+          a.row.codex.from === undefined, b.row.codex.from === undefined));
       const last = tied.filter(t => !t.row.codex.total);
       const known = tied.every(t => t.prior);
-      if (!last.length || (consumed != null && (known || (tied.some(t => t.archived) && tied.some(t => !t.archived))))) {
-        let pos = start, index = 0, base = consumed;
+      if (!last.length || known || (tied.some(t => t.archived) && tied.some(t => !t.archived))) {
+        let pos = start, index = 0, base = consumed ?? 0;
         for (const count of counts) {
           const next = counterSize(count.row.codex.total);
-          // A previously reconciled interval already excludes any known
-          // earlier increments; do not move a later one into that interval.
-          const own = known || count.row.codex.from === undefined ? size(count.row.entry) : 1;
+          // A saved delta normally excludes all earlier increments. If
+          // its baseline was a last-only event in this very millisecond,
+          // a newly discovered predecessor can still shrink that delta.
+          const { entry, codex } = count.row;
+          const tiedBaseline = counts.length === 1 && codex.from === entry.timestamp;
+          const own = codex.from === undefined || (known && !tiedBaseline) ? size(entry) : 1;
           while (index < last.length && base + size(last[index].row.entry) <= next - own) {
             base += size(last[index].row.entry);
             timeline[pos++] = last[index++];
@@ -163,29 +194,32 @@ export function reconcileCounters(matches, stored, used) {
     if (!timeline.some(item => item.row.codex.from !== undefined)) continue;
     orderTimeline(timeline);
     let anchor;
-    const increments = [];
+    const increments = [], fresh = [], retained = [];
     for (const item of timeline) {
       const { row } = item;
       const { entry, codex } = row;
-      if (!codex.total) {
-        increments.push(item);
-        continue;
-      }
       const baseline = codex.from !== undefined ? baselineFor(row, anchor, increments) : null;
-      anchor = item;
-      increments.length = 0;
-      if (!baseline?.previous) continue;
-      const { previous, total } = baseline;
-      const time = previous.row.entry.timestamp;
-      if (codex.from != null && time < codex.from) continue;
-      const tokens = tokenFields(codex.total, total);
-      if (tokens && (codex.from === null || size(tokens) < size(entry))) {
-        item.row = { ...row, fingerprint: null, entry: { ...entry, ...tokens }, codex: { ...codex, from: time } };
-        item.keepExisting = false;
-        if (item.archived) corrections.set(item.prior, item);
-      } else if (codex.from != null && codex.total.every((n, i) => n === total[i])) {
-        matchRepeated(item, previous, used, corrections);
+      const time = baseline?.previous?.row.entry.timestamp;
+      if (time != null && (codex.from == null || time >= codex.from)) {
+        const tokens = tokenFields(codex.total, baseline.total);
+        if (tokens && (codex.from === null || size(tokens) < size(entry))) {
+          item.row = { ...row, fingerprint: null, entry: { ...entry, ...tokens }, codex: { ...codex, from: time } };
+          item.keepExisting = false;
+          if (item.archived) corrections.set(item.prior, item);
+        } else if (codex.total.every((n, i) => n === baseline.total[i])) {
+          if (codex.from != null) matchRepeated(item, fresh, retained, matches, used, corrections);
+          continue;
+        }
       }
+      if (codex.total) {
+        anchor = item;
+        increments.length = 0;
+        // Each side's next delta starts at its own last known total.
+        if (item.prior) fresh.length = 0;
+        if (!item.archived) retained.length = 0;
+      } else increments.push(item);
+      if (item.archived) retained.push(item);
+      else if (!item.prior && item.row.codex.from !== null) fresh.push(item);
     }
   }
   return [...corrections.values()];

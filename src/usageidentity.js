@@ -124,6 +124,9 @@ function selectObservation(match, importing) {
     const growth = totalTokens(row.entry) - totalTokens(prior.entry);
     match.keepExisting = importing ? Boolean(prior.local_state) || growth <= 0 : growth < 0;
   } else if (row.entry.client === 'zcode' || row.entry.client === 'codex') {
+    // A repeated total may represent different gaps in the two sources.
+    // Preserve the incoming amount before selecting the narrower delta.
+    if (row.codex?.from != null) match.incomingDelta = row.entry;
     match.row = mergeReplay(row, prior, importing);
     match.keepExisting = importing && isDeepStrictEqual(match.row.entry, prior.entry) &&
       isDeepStrictEqual(match.row.codex, prior.codex) && match.row.replay_key === prior.replay_key;
@@ -211,7 +214,7 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
   }
   const corrections = reconcileCounters(matches, stored, used);
   const missing = stored.filter(row => !used.has(row));
-  matches = matches.filter(match => match.row.codex?.from !== null);
+  matches = matches.filter(match => !match.redundant && match.row.codex?.from !== null);
   const assigned = new Set(byId.keys()), next = new Map();
   function assignFingerprint(match) {
     const { row } = match;
@@ -234,10 +237,11 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
 
 export function mergeLiveRows(stored, incoming) {
   const { matches, missing, corrections } = reconcileUsage(stored, incoming);
-  const merged = matches.map(({ prior, row, keepExisting }) => {
+  const merged = matches.map(({ prior, origin, row, keepExisting }) => {
     if (keepExisting) return prior;
     const retainCost = prior?.reported_cost && !row.reported_cost;
-    const price = prior?.entry.model === row.entry.model ? prior.price : null;
+    const source = prior ?? origin;
+    const price = source?.entry.model === row.entry.model ? source.price : null;
     return { ...row, price, ...(retainCost ? {
       entry: { ...row.entry, costUsd: prior.entry.costUsd }, reported_cost: 1,
     } : {}) };

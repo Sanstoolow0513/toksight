@@ -159,6 +159,13 @@ const [meta, turn, first, middle, end] = readFileSync(rollout, 'utf8').trim().sp
 const frames = [first, middle, end];
 const segment = n => '.codex/sessions/segment-' + n + '.jsonl';
 const tokenCounts = entries => entries.map(e => summarize([e]).totalTokens).sort((a, b) => a - b);
+const counter = (day, total, last) => ({
+  type: 'token_count', timestamp: new Date(2026, 7, day + 1, 12).toISOString(),
+  info: {
+    ...(total ? { total_token_usage: { input_tokens: total } } : {}),
+    ...(last ? { last_token_usage: { input_tokens: last } } : {}),
+  },
+});
 
 test('a missing or backfilled Codex segment must not be billed inside its successor as well', async t => {
   const { web, db, write, check } = fixture(t);
@@ -263,14 +270,7 @@ test('last-only increments tied with a Codex counter keep their position when lo
 
 test('a scoped Codex query includes earlier increments even when the last visible baseline is in range', async t => {
   const { write, web, cli, check } = fixture(t);
-  const events = [0, 1, 2, 3].map(i => ({
-    type: 'token_count', timestamp: new Date(2026, 7, i + 1, 12).toISOString(),
-    info: {
-      ...(i === 0 || i === 3 ? { total_token_usage: { input_tokens: (i + 1) * 10 } } : {}),
-      ...(i < 3 ? { last_token_usage: { input_tokens: 10 } } : {}),
-    },
-  }));
-  const [a, b, c, d] = events;
+  const a = counter(0, 10, 10), b = counter(1, null, 10), c = counter(2, null, 10), d = counter(3, 40);
   write(segment(0), meta, turn, a, b);
   await web.refresh();
   write(segment(0), meta, turn, a, c, d);
@@ -399,6 +399,104 @@ test('a repeated cumulative counter is not another charge when the original segm
     assert.equal(db.importDatabase(backup).duplicates, 2);
     assert.equal(db.read().entries.length, 2);
   }
+});
+
+test('a repeated Codex total can cover an earlier gap before a last-only increment', async t => {
+  const a = counter(0, 10, 10), c = counter(2, null, 30), d = counter(3, 60);
+  for (const b of [counter(1, 30, 20), counter(1, null, 20)]) {
+    const verify = entries => assert.deepEqual(entries.map(e => [e.timestamp, e.inputTokens]).sort(),
+      [a, b, c].map((e, i) => [Date.parse(e.timestamp), (i + 1) * 10]));
+    const complete = [a, b, c, d], partial = [a, c, d];
+    const backups = [];
+    for (const [start, next] of [[complete, partial], [partial, complete]]) {
+      const { write, check, cli, web, db } = fixture(t);
+      write(segment(0), meta, turn, ...start);
+      await web.refresh();
+      backups.push(db.exportDatabase());
+      write(segment(0), meta, turn, ...next);
+      assert.deepEqual(tokenCounts(await cli({ since: Date.parse(c.timestamp) })), [30]);
+      await check(verify);
+      write(segment(0), meta, turn, ...start);
+      await check(verify);
+    }
+    for (const [one, two] of [backups, backups.toReversed()]) {
+      const { db, ctx, web, write } = fixture(t);
+      db.importDatabase(one);
+      db.importDatabase(two);
+      verify(db.read().entries);
+      for (const bytes of backups) assert.equal(db.importDatabase(bytes).duplicates, 3);
+      write(segment(0), meta, turn, ...complete);
+      await web.refresh();
+      write(segment(0), meta, turn);
+      await web.refresh();
+      assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+      verify(db.read().entries);
+    }
+    // A wider backup can have just one difference for both missing
+    // requests. Both remain protected once their logs are available.
+    const source = fixture(t);
+    source.write(segment(0), meta, turn, a, d);
+    await source.web.refresh();
+    const outer = source.db.exportDatabase();
+    for (const restoreFirst of [true, false]) {
+      const { db, ctx, web, write } = fixture(t);
+      if (restoreFirst) db.importDatabase(outer);
+      write(segment(0), meta, turn, ...complete, counter(4, 100, 40));
+      await web.refresh();
+      if (!restoreFirst) assert.equal(db.importDatabase(outer).duplicates, 2);
+      write(segment(0), meta, turn);
+      await web.refresh();
+      assert.equal(pruneHistory({ confirm: true }, ctx).totalTokens, 40);
+      verify(db.read().entries);
+    }
+  }
+});
+
+test('a repeated total tied with an explicit Codex request does not depend on file order', async t => {
+  const { check, write } = fixture(t);
+  const a = counter(0, 10, 10), b = counter(1, 30, 20), repeat = counter(1, 30);
+  write(segment(0), meta, turn, a, repeat);
+  const original = write(segment(1), meta, turn, b);
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20]);
+  await check(verify);
+  rmSync(original);
+  await check(verify);
+  const single = fixture(t);
+  single.write(segment(0), meta, turn, a, repeat, b);
+  await single.check(verify);
+});
+
+test('overlapping backups can fill different gaps at the same repeated counter', async t => {
+  const a = counter(0, 10, 10), b = counter(1, 30, 20);
+  const c = counter(2, null, 30), d = counter(3, null, 40), repeat = counter(4, 100);
+  const left = [a, c, d, repeat], right = [a, b, repeat];
+  for (const [local, remote] of [[left, right], [right, left]]) {
+    const source = fixture(t);
+    source.write(segment(0), meta, turn, ...remote);
+    await source.web.refresh();
+    const bytes = source.db.exportDatabase();
+    const { write, web, db, ctx } = fixture(t);
+    write(segment(0), meta, turn, ...local);
+    await web.refresh();
+    const result = db.importDatabase(bytes);
+    assert.equal(result.imported + result.updated + result.duplicates, remote.length);
+    assert.ok(readDatabaseBackup(db.exportDatabase()).rows.every(r => r.import_kind === 'backup'));
+    assert.equal(db.importDatabase(bytes).duplicates, remote.length);
+    write(segment(0), meta, turn);
+    await web.refresh();
+    assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+    assert.deepEqual(tokenCounts(db.read().entries), [10, 20, 30, 40]);
+  }
+});
+
+test('a late checkpoint narrows a saved difference even when the last increment shares its timestamp', async t => {
+  const { write, check, web } = fixture(t);
+  write(segment(0), meta, turn, counter(0, 10, 10), counter(2, null, 30), counter(2, 100));
+  await web.refresh();
+  write(segment(0), meta, turn, counter(1, 30, 20));
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 30, 40]);
+  await check(verify);
+  await check(verify);
 });
 
 test('Codex last-only replays in a headerless archive retain their model and multiplicity', async t => {

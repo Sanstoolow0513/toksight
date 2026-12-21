@@ -214,8 +214,8 @@ export function applyScan(db, rows, scans, at) {
     if (prior.local_state === 'current' && complete.has(prior.entry.client)) archive.run(prior.id);
   }
   const observed = new Map();
-  for (const { row, prior, fingerprint, keepExisting } of matches) {
-    write({ ...row, fingerprint, local_state: 'current' }, prior, keepExisting);
+  for (const { row, prior, origin, fingerprint, keepExisting } of matches) {
+    write({ ...row, fingerprint, local_state: 'current' }, prior ?? origin, keepExisting);
     observed.set(row.entry.client, (observed.get(row.entry.client) ?? 0) + 1);
   }
   const putRun = db.prepare(`INSERT INTO collection_runs
