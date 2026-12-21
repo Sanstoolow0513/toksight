@@ -948,6 +948,44 @@ test('confirming a Codex duplicate undoes only the extra deduction even after pr
   }
 });
 
+test('a returning Codex request can confirm an old deduction after either or both copies were pruned', async t => {
+  const a = counter(0, 10, 10), b = counter(1, null, 20), d = counter(1, 30);
+  for (const middle of [[], [counter(2, null, 40)]]) {
+    const end = counter(3, middle.length ? 120 : 80);
+    for (const kept of [[d], [b], []]) {
+      const { ctx, db, web, write, check, cli } = fixture(t);
+      write(segment(0), meta, turn, b);
+      await web.refresh();
+      write(segment(0), meta, turn, a, d, ...middle, end);
+      await web.refresh();
+      write(segment(0), meta, turn, a, ...kept, end);
+      await web.refresh();
+      const pruned = pruneHistory({ confirm: true }, ctx);
+      assert.equal(pruned.removed, 2 - kept.length + middle.length);
+      const before = db.exportDatabase();
+      write(segment(0), meta, turn, a, b, d, end);
+      assert.deepEqual(tokenCounts(await cli({ since: Date.parse(end.timestamp) })), [50]);
+      const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 50]);
+      await check(verify);
+      await check(verify);
+      const confirmed = db.exportDatabase();
+      const replica = fixture(t);
+      replica.db.importDatabase(before);
+      replica.write(segment(0), meta, turn, a, b, d, end);
+      await replica.check(verify);
+      for (const [one, two] of [[before, confirmed], [confirmed, before]]) {
+        const restored = fixture(t);
+        restored.db.importDatabase(one);
+        restored.db.importDatabase(two);
+        verify(restored.db.read().entries);
+        assert.equal(restored.db.importDatabase(confirmed).duplicates, 3);
+      }
+      write(segment(0), meta, turn, a, b, d, ...middle, end);
+      await check(entries => assert.equal(summarize(entries).totalTokens, middle.length ? 120 : 80));
+    }
+  }
+});
+
 test('a headerless request replacing a Codex difference keeps its billing channel and known model', async t => {
   const a = counter(0, 10, 10), c = counter(1, null, 30), d = counter(1, 40);
   const id = '12345678-abcd-1234-abcd-123456789abc';

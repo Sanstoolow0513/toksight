@@ -25,11 +25,17 @@ function measuredDelta(total, baseline) {
 // Only a confirmed duplicate at this exact starting counter can undo
 // a deduction. Other gaps may be filled in the same scan, so this is an
 // upper bound, also limited by the observed increase in each counter.
-function recoveryLimit({ entry, codex }, combined) {
-  const { anchor, total } = codex;
-  if (!anchor || !combined || anchor.time !== combined.entry.timestamp ||
-      compareCounters(anchor.total, combined.codex.total) !== 0) return null;
-  return addCounters(vector(entry), vector(combined.entry)).map((n, i) => Math.min(n, total[i] - anchor.total[i]));
+function recoveryLimit({ entry, codex }, combined, billed) {
+  const { anchor, total, deducted } = codex;
+  if (!anchor) return null;
+  // The original row(s) can be gone after cleanup. A newly observed
+  // request can independently prove the deduction, but only if its
+  // identity, timestamp and confirmed total all match.
+  const proof = deducted
+    ? billed.findLast(({ row }) => row.replay_key === deducted && row.codex.from === undefined && row.codex.total)?.row
+    : combined;
+  if (!proof || anchor.time !== proof.entry.timestamp || compareCounters(anchor.total, proof.codex.total) !== 0) return null;
+  return addCounters(vector(entry), vector(proof.entry)).map((n, i) => Math.min(n, total[i] - anchor.total[i]));
 }
 
 // For an equal timestamp and total, account for an explicit request
@@ -438,8 +444,8 @@ export function reconcileCounters(matches, stored, used, importing) {
         continue;
       }
       const observation = item.observation ?? item.row;
-      const restored = recoveryLimit(item.row, combined);
-      if (restored && item.row.codex.deducted && item.row.codex.deducted === combined.replay_key) {
+      const restored = recoveryLimit(item.row, combined, state.billed);
+      if (restored && item.row.codex.deducted) {
         // Remove only the proven duplicate, retaining the time and
         // subtraction of any later (possibly pruned) increments.
         const { deducted, ...next } = item.row.codex;
