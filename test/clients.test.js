@@ -203,9 +203,8 @@ test('opencode db parser reads message rows when sqlite is available', async (t)
     t.skip('node:sqlite unavailable on this Node version');
     return;
   }
-  const tmp = path.join(os.tmpdir(), `toksight-test-${Date.now()}-oc`);
-  const { mkdirSync } = await import('node:fs');
-  mkdirSync(tmp, { recursive: true });
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'toksight-opencode-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
   const db = new DatabaseSync(path.join(tmp, 'opencode.db'));
   db.exec(`
     CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT);
@@ -239,11 +238,11 @@ test('opencode db parser reads message rows when sqlite is available', async (t)
   assert.equal(warnings.length, 0);
 });
 
-test('opencode parser warns when the db exists but cannot be read', async () => {
-  const tmp = path.join(os.tmpdir(), `toksight-test-${Date.now()}-oc-dir`);
-  const { mkdirSync } = await import('node:fs');
+test('opencode parser warns when the db exists but cannot be read', async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'toksight-opencode-dir-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
   // A directory where opencode.db should be: it exists, but SQLite cannot open it.
-  mkdirSync(path.join(tmp, 'opencode.db'), { recursive: true });
+  await mkdir(path.join(tmp, 'opencode.db'));
   const { entries, warnings } = await opencode.collect({ env: { OPENCODE_PATH: tmp }, home: os.homedir() });
   assert.equal(entries.length, 0); // no legacy JSON storage either
   assert.equal(warnings.length, 1);
@@ -286,7 +285,7 @@ test('kimi parser reads wire.jsonl usage records and state metadata', async () =
 });
 
 test('kimi parser warns when state.json exists but cannot be read', async () => {
-  const tmp = path.join(os.tmpdir(), `toksight-test-${Date.now()}-kimi-bad`);
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'toksight-kimi-bad-'));
   const { mkdirSync, writeFileSync, rmSync } = await import('node:fs');
   const session = path.join(tmp, 'sessions', 'wd', 'session_bad', 'agents', 'main');
   mkdirSync(session, { recursive: true });
@@ -328,10 +327,10 @@ test('zcode rollout parser splits cache reads from total prompt and skips empty'
   assert.equal(e.timestamp, Date.parse('2026-08-29T10:00:05.000Z'));
 });
 
-test('zcode parser warns when the db exists but cannot be read', async () => {
-  const tmp = path.join(os.tmpdir(), `toksight-test-${Date.now()}-zc-dir`);
-  const { mkdirSync } = await import('node:fs');
-  mkdirSync(path.join(tmp, 'cli', 'db', 'db.sqlite'), { recursive: true });
+test('zcode parser warns when the db exists but cannot be read', async t => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'toksight-zcode-dir-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  await mkdir(path.join(tmp, 'cli', 'db', 'db.sqlite'), { recursive: true });
   const { entries, warnings } = await zcode.collect({ env: { ZCODE_HOME: tmp }, home: os.homedir() });
   assert.equal(entries.length, 0); // no rollout logs either
   assert.equal(warnings.length, 1);
@@ -346,9 +345,9 @@ test('zcode db parser reads model_usage when sqlite is available', async (t) => 
     t.skip('node:sqlite unavailable on this Node version');
     return;
   }
-  const tmp = path.join(os.tmpdir(), `toksight-test-${Date.now()}`);
-  const { mkdirSync } = await import('node:fs');
-  mkdirSync(path.join(tmp, 'cli', 'db'), { recursive: true });
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'toksight-zcode-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  await mkdir(path.join(tmp, 'cli', 'db'), { recursive: true });
   const db = new DatabaseSync(path.join(tmp, 'cli', 'db', 'db.sqlite'));
   db.exec(`
     CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT);

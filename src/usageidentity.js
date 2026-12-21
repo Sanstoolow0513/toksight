@@ -88,6 +88,15 @@ export function mergeLegacyRows(local, imported) {
 
 const totalTokens = (entry) => entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheWriteTokens;
 
+function replayContext(first, other) {
+  const providerId = first.providerId ?? other.providerId;
+  return {
+    model: first.model === 'unknown' ? other.model : first.model,
+    directory: first.directory ?? other.directory, title: first.title ?? other.title,
+    ...(providerId != null ? { providerId } : {}),
+  };
+}
+
 function mergeReplay(row, prior, importing) {
   // Prefer SQLite across ZCode layouts, but accept refreshed metadata in
   // the same layout. Either Codex segment can lack session or turn headers.
@@ -98,19 +107,15 @@ function mergeReplay(row, prior, importing) {
   const primary = keepContext ? prior : row;
   const first = primary.entry, other = keepContext ? row.entry : prior.entry;
   const measurement = isCodex ? codexMeasurement(row, prior) : primary;
-  const providerId = first.providerId ?? other.providerId;
-  const model = first.model === 'unknown' ? other.model : first.model;
   const keepCost = importing && (prior.reported_cost || !row.reported_cost);
   const entry = {
-    ...measurement.entry, model, costUsd: keepCost ? prior.entry.costUsd : row.entry.costUsd,
-    directory: first.directory ?? other.directory, title: first.title ?? other.title,
-    ...(providerId != null ? { providerId } : {}),
+    ...measurement.entry, ...replayContext(first, other), costUsd: keepCost ? prior.entry.costUsd : row.entry.costUsd,
   };
   return {
     ...row, entry, codex: measurement.codex,
-    fingerprint: model === measurement.entry.model ? measurement.fingerprint : null,
+    fingerprint: entry.model === measurement.entry.model ? measurement.fingerprint : null,
     replay_key: isCodex ? row.replay_key ?? prior.replay_key : replayKey(primary),
-    ...(model !== row.entry.model ? { price: null, price_json: 'null' } : {}),
+    ...(entry.model !== row.entry.model ? { price: null, price_json: 'null' } : {}),
   };
 }
 
@@ -138,9 +143,29 @@ function selectObservation(match, importing) {
   }
 }
 
+// A difference and its explicit replacement have different replay keys.
+// Preserve the replacement's measurement, but complete its session headers
+// just as we would for a direct replay. A model change needs a new identity.
+function fillCounterContext(match, source) {
+  const selected = match.keepExisting ? match.prior : match.row;
+  const context = replayContext(selected.entry, source.entry);
+  if (Object.keys(context).every(k => selected.entry[k] === context[k])) return;
+  const takeCharge = match.keepExisting && source.reported_cost && !selected.reported_cost;
+  match.row = {
+    ...selected,
+    entry: { ...selected.entry, ...context, ...(takeCharge ? { costUsd: source.entry.costUsd } : {}) },
+    ...(takeCharge ? { reported_cost: 1 } : {}),
+    ...(selected.entry.model !== context.model ? {
+      fingerprint: null, price: source.price ?? null, price_json: source.price_json ?? 'null',
+    } : {}),
+  };
+  match.keepExisting = false;
+}
+
 // Fold provenance before retiring a confirmed pair of Codex aliases.
 // Prefer the explicit request's identity and keep any trusted charge.
 function combineOrigins({ match, duplicate }) {
+  fillCounterContext(match, duplicate);
   const prior = match.prior;
   const usePrice = prior.price_id == null && prior.entry.model === duplicate.entry.model;
   match.prior = {
@@ -229,16 +254,26 @@ export function reconcileUsage(stored, incoming, { importing = false } = {}) {
   }
   const { corrections, aliases } = reconcileCounters(matches, stored, used, importing);
   const missing = stored.filter(row => !used.has(row));
-  matches = matches.filter(match => match.row.codex?.from !== null);
+  matches = matches.filter(match => !match.redundant && match.row.codex?.from !== null);
   // The final counters, including unresolved backup ranges, are known
   // only after the whole session has been reconciled.
-  if (importing) {
-    for (const match of matches) {
-      const { row, prior } = match;
-      if (prior && !match.keepExisting && (row.entry.client === 'codex' || row.entry.client === 'zcode')) {
-        match.keepExisting = isDeepStrictEqual(row.entry, prior.entry) &&
-          isDeepStrictEqual(row.codex, prior.codex) && row.replay_key === prior.replay_key;
+  for (const match of matches) {
+    const { prior, origin, copy } = match;
+    if (copy) {
+      fillCounterContext(match, copy);
+      if (copy.reported_cost && !prior?.reported_cost && !match.row.reported_cost) {
+        match.row = { ...match.row, reported_cost: 1, entry: { ...match.row.entry, costUsd: copy.entry.costUsd } };
+        match.keepExisting = false;
       }
+    }
+    const source = prior ?? origin;
+    if (source && match.row.entry.client === 'codex' && source.replay_key !== match.row.replay_key) {
+      fillCounterContext(match, match.keepExisting ? match.row : source);
+    }
+    const { row } = match;
+    if (importing && prior && !match.keepExisting && (row.entry.client === 'codex' || row.entry.client === 'zcode')) {
+      match.keepExisting = isDeepStrictEqual(row.entry, prior.entry) &&
+        isDeepStrictEqual(row.codex, prior.codex) && row.replay_key === prior.replay_key;
     }
   }
   for (const alias of aliases) combineOrigins(alias);
@@ -268,7 +303,7 @@ export function mergeLiveRows(stored, incoming) {
     if (keepExisting) return prior;
     const retainCost = prior?.reported_cost && !row.reported_cost;
     const source = prior ?? origin;
-    const price = source?.entry.model === row.entry.model ? source.price : null;
+    const price = source?.entry.model === row.entry.model ? source.price : row.price ?? null;
     return { ...row, price, ...(retainCost ? {
       entry: { ...row.entry, costUsd: prior.entry.costUsd }, reported_cost: 1,
     } : {}) };

@@ -252,15 +252,18 @@ function confirmIncrement(increment, total, corrections) {
   if (increment.archived) corrections.set(increment.prior, increment);
 }
 
-// Never retire a stored event on a partial counter match. Both old rows
-// must exist, and a live or restored explicit observation must now confirm
-// the same time, endpoint and charge as the redundant saved difference.
+// A live or restored explicit request must confirm the same time,
+// endpoint and charge as the saved or incoming difference.
 function confirmedAlias(item, actual) {
-  if (!item.archived || item.prior.codex.from == null || !actual.prior || actual.archived) return false;
+  if (item.row.codex.from == null || !actual.prior || actual.archived) return false;
   const { codex, entry } = actual.row;
-  return codex.from === undefined && codex.total && entry.timestamp === item.row.entry.timestamp &&
-    compareCounters(codex.total, item.row.codex.total) === 0 &&
-    compareCounters(vector(entry), vector(item.row.entry)) === 0;
+  // An increment at the same time was already subtracted from this
+  // delta. An equal amount can represent a gap before that increment.
+  const agrees = row => row.codex?.from != null && !(row.codex.anchor && row.codex.from === entry.timestamp) &&
+    entry.timestamp === row.entry.timestamp && compareCounters(codex.total, row.codex.total) === 0 &&
+    compareCounters(vector(entry), vector(row.entry)) === 0;
+  return codex.from === undefined && codex.total && agrees(item.row) && (!item.prior || agrees(item.prior)) &&
+    (item.observation?.codex?.from == null || agrees(item.observation));
 }
 
 function splitDelta(item, observation, repeated, state, anchor) {
@@ -390,7 +393,7 @@ export function reconcileCounters(matches, stored, used, importing) {
         item.row.codex.backupStart || item.prior?.codex?.backupStart)) continue;
     includeStarts(timeline);
     orderTimeline(timeline);
-    let anchor;
+    let anchor, combined;
     const increments = [], fresh = [], retained = [];
     const state = { fresh, retained, matches, used, corrections, importing, billed: [] };
     for (const item of timeline) {
@@ -407,7 +410,13 @@ export function reconcileCounters(matches, stored, used, importing) {
       let repeated = false;
       if (time != null && (codex.from == null || time >= codex.from)) {
         const tokens = tokenFields(codex.total, baseline.total);
-        if (tokens && (codex.from === null || size(tokens) < size(entry))) {
+        // An ambiguous increment can have been deducted a second time
+        // from the next delta. Reverse only the newly confirmed overlap,
+        // never a missing or pruned predecessor.
+        const restore = tokens && codex.anchor && combined && codex.anchor.time === combined.entry.timestamp &&
+          compareCounters(codex.anchor.total, combined.codex.total) === 0 &&
+          compareCounters(vector(tokens), addCounters(vector(entry), vector(combined.entry))) === 0;
+        if (tokens && (codex.from === null || size(tokens) < size(entry) || restore)) {
           const corrected = { ...entry, ...tokens };
           const next = { total: codex.total, from: time };
           if (codex.backupStart) next.backupStart = codex.backupStart;
@@ -423,8 +432,15 @@ export function reconcileCounters(matches, stored, used, importing) {
         confirmIncrement(baseline.previous, codex.total, corrections);
       }
       if (repeated && confirmedAlias(item, baseline.previous)) {
-        used.add(item.prior);
-        aliases.push({ match: baseline.previous, duplicate: item.prior });
+        combined = baseline.previous.row;
+        if (item.prior) {
+          used.add(item.prior);
+          aliases.push({ match: baseline.previous, duplicate: item.prior });
+        }
+        if (!item.archived) {
+          baseline.previous.copy = observation;
+          item.redundant = true;
+        }
       } else if (codex.from != null) splitDelta(item, observation, repeated, state, anchor);
       else if (repeated && !increments.length && anchor?.row.codex.from != null && retained.at(-1) === anchor) {
         // A rollout can rotate down to just a repeat of the saved
@@ -435,10 +451,9 @@ export function reconcileCounters(matches, stored, used, importing) {
       if (codex.total) {
         anchor = item;
         increments.length = 0;
-        // Each side's next delta starts at its own last known total.
-        if (item.prior?.codex?.total) fresh.length = 0;
-        if (!item.archived && observation.codex?.total) retained.length = 0;
       } else increments.push(item);
+      // Another difference can still refer to a gap before the latest
+      // checkpoint. Its own interval bounds the eligible observations.
       if (item.archived) retained.push(item);
       else if (!item.prior && item.row.codex.from !== null) fresh.push(item);
     }

@@ -784,6 +784,101 @@ test('a confirmed same-time duplicate coalesces two previously separate saved ro
   }
 });
 
+test('an equal last-only charge already subtracted from a difference cannot replace the gap', async t => {
+  const a = counter(0, 10, 10), b = counter(1, 30);
+  for (const amount of [20, 30]) {
+    const c = counter(2, null, amount), d = counter(2, 30 + amount);
+    const batch = [a, c, d], full = [a, b, c, d];
+    const source = fixture(t);
+    source.write(segment(0), meta, turn, ...batch);
+    await source.web.refresh();
+    const backup = source.db.exportDatabase();
+    for (const imported of [true, false]) {
+      const { write, web, db, check, ctx } = fixture(t);
+      write(segment(0), meta, turn, b, d);
+      await web.refresh();
+      if (imported) db.importDatabase(backup);
+      else {
+        write(segment(0), meta, turn, ...batch);
+        await web.refresh();
+      }
+      const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, amount]);
+      verify(db.read().entries);
+      write(segment(0), meta, turn, c);
+      await check(verify);
+      await check(verify);
+      if (imported) assert.equal(pruneHistory({ confirm: true }, ctx).removed, 0);
+      write(segment(0), meta, turn, ...full);
+      await check(verify);
+      await check(verify);
+      const byTime = db.read().entries.sort((x, y) => x.timestamp - y.timestamp);
+      assert.deepEqual(byTime.map(e => e.timestamp), [a, b, c].map(e => Date.parse(e.timestamp)));
+      if (imported) assert.ok(readDatabaseBackup(db.exportDatabase()).rows.every(r => r.import_kind === 'backup'));
+    }
+  }
+});
+
+test('confirming the order of tied Codex requests undoes any extra subtraction from the next delta', async t => {
+  const a = counter(0, 10, 10), b = counter(1, null, 20), d = counter(1, 30);
+  const c = counter(2, null, 40), end = counter(3, 120);
+  const { write, web, check, cli, db } = fixture(t);
+  write(segment(0), meta, turn, b);
+  await web.refresh();
+  write(segment(0), meta, turn, a, d, c, end);
+  await web.refresh();
+  const ambiguous = db.exportDatabase();
+  write(segment(0), meta, turn, a, b, d, c, end);
+  const verify = entries => assert.deepEqual(tokenCounts(entries), [10, 20, 40, 50]);
+  assert.deepEqual(tokenCounts(await cli({ since: Date.parse(end.timestamp) })), [50]);
+  await check(verify);
+  await check(verify);
+  const confirmed = db.exportDatabase();
+  for (const [one, two] of [[confirmed, ambiguous], [ambiguous, confirmed]]) {
+    const target = fixture(t);
+    target.db.importDatabase(one);
+    target.db.importDatabase(two);
+    verify(target.db.read().entries);
+    assert.equal(target.db.importDatabase(ambiguous).duplicates, 5);
+    assert.equal(target.db.importDatabase(confirmed).duplicates, 4);
+    verify(target.db.read().entries);
+  }
+});
+
+test('a headerless request replacing a Codex difference keeps its billing channel and known model', async t => {
+  const a = counter(0, 10, 10), c = counter(1, null, 30), d = counter(1, 40);
+  const id = '12345678-abcd-1234-abcd-123456789abc';
+  const file = '.codex/sessions/rollout-2026-08-29T00-00-00-' + id + '.jsonl';
+  const header = { type: 'session_meta', payload: { id, cwd: 'C:/proj', model_provider: 'my_proxy' } };
+  for (const exists of [false, true]) {
+    for (const context of [[turn], []]) {
+      const { db, write, web, check } = fixture(t);
+      write('cache/litellm-pricing.json', { fetchedAt: Date.now(), data: {
+        'gpt-5.2': { mode: 'chat', litellm_provider: 'openai', input_cost_per_token: 1, output_cost_per_token: 1 },
+      } });
+      if (exists) {
+        write(file, ...context, a, c);
+        await web.refresh();
+      }
+      write(file, header, turn, a, d);
+      await web.refresh();
+      write(file, ...context, a, c, d);
+      const verify = entries => {
+        assert.deepEqual(tokenCounts(entries), [10, 30]);
+        for (const e of entries) {
+          assert.deepEqual([e.providerId, e.directory, e.model, e.costUsd], ['my_proxy', 'C:/proj', 'gpt-5.2', null]);
+        }
+      };
+      await check(verify);
+      await check(verify);
+      const other = fixture(t);
+      const bytes = db.exportDatabase();
+      assert.equal(other.db.importDatabase(bytes).imported, 2);
+      assert.equal(other.db.importDatabase(bytes).duplicates, 2);
+      verify(other.db.read().entries);
+    }
+  }
+});
+
 test('overlapping backups can fill different gaps at the same repeated counter', async t => {
   const a = counter(0, 10, 10), b = counter(1, 30, 20);
   const c = counter(2, null, 30), d = counter(3, null, 40), repeat = counter(4, 100);
